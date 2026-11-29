@@ -47,13 +47,36 @@ For a better understanding of the script arguments it's possible to use `--help`
 The demorphing and analysis pipeline is executed by `orchestrator.py`, which runs every stage of the project.
 
 ```bash
-python orchestrator.py --morphs <morphed_imgs_dir> --original <original_imgs_dir> --algorithm <algorithm_code> --stats_path <save_stats_dir> --output <demorphed_imgs_output_dir>
+python orchestrator.py --morphs <morphed_imgs_dir> --original <original_imgs_dir> --algorithm <algorithm_code> --output <full_demorphed_outputs>
 ```
-
 Note:
 - The `--algorithm` flag requires the code of the algorithm used to morph faces, e.g., *C05, C24, ...* ([Arc2Morph](https://github.com/MI-BioLab/arc2morph.git)).
 - By default, the `--pose` flag is set to `-1`, so each face is extracted using every available pose (11, 12, 13).
 - The orchestrator runs each script in its own environment.
+
+#### Output
+By default, output is organized as the following example
+```bash
+Arc2DeMorph/
+├── comparisons
+│   ├── CXX
+│   └── CYY
+├── distance_stats
+│   ├── LOG_stats_arcface-slerp_CXX.log
+│   ├── LOG_stats_encoded-slerp_CXX.log
+│   ├── LOG_stats_arcface-slerp_CYY.log
+│   ├── LOG_stats_encoded-slerp_CYY.log
+│   ├── stats_arcface-slerp_CXX.csv
+│   ├── stats_encoded-slerp_CXX.csv
+│   ├── stats_arcface-slerp_CYY.csv
+│   └── stats_encoded-slerp_CYY.csv
+├── invslerp
+│   ├── CXX
+│   └── CYY
+└── gate_result.log
+```        
+
+
 
 ### Run the scripts individually
 
@@ -69,11 +92,10 @@ Run it in the Arc2Face environment as follows:
 python demorph.py --morphs <morphed_imgs_path> --original <original_imgs_path> --algorithm <algorithm_code> --output <output_dir_path> --pose <face_pose_used_to_extract>
 ```
 
-> The same flags as in the Arc2Morph project are provided.
-
-For demorphing, it is possible to specify the face pose to extract; by default, this is set to `1`.
-
-> Interpolation is set to `encoded-slerp` by default.
+Flags
+- The same flags as in the Arc2Morph project are provided.
+- For demorphing, it is possible to specify the face pose to extract; by default, this is set to `1`.
+- Interpolation is set to `encoded-slerp` by default.
 
 #### Distance
 
@@ -83,7 +105,12 @@ For demorphing, it is possible to specify the face pose to extract; by default, 
 ```bash
 python distance.py --morphs <morphed_imgs_path> --original <original_imgs_path> --algorithm <algorithm_code> --extracted <extracted_imgs_path> --output <output_path>
 ```
+It is possible to specify the verification threshold using `--threshold`; the default value is `0.5143`.
 
+##### Output
+By default, statistics `.csv` are generated in `./distance_stats/` directory.
+
+Due to repeated feature extraction on same images, in `./embedding_cache/` are saved images embedding to make faster the DeepFace identity verification.
 #### Gate check
 
 > Execution must take place in the DeepFace environment.
@@ -91,7 +118,5 @@ python distance.py --morphs <morphed_imgs_path> --original <original_imgs_path> 
 Run a summary using the statistics saved in the `.csv` files.
 
 ```bash
-python gate_check.py --csv <distance_stats_path>
+python gate_check.py --csv <distance_stats_path> --output <output_directory>
 ```
-
-It is possible to specify the gate pass threshold using `--threshold`; the default value is `0.5143`.
