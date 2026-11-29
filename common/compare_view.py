@@ -15,6 +15,9 @@ Usage:
 """
 import re
 from pathlib import Path
+import logging
+
+logger = logging.getLogger(__name__)
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -63,15 +66,12 @@ def make_contact_sheet(images, labels=None, cols=4, cell=384, pad=10,
         sheet.save(out)
     return sheet
 
-
-def export_sheets(entries, interp_mode, out_dir="comparisons", cols=5, cell=320, keys=IMAGE_KEYS):
+def export_sheets(entries, interp_mode, out_dir="comparisons", cols=5, cell=320,
+                  keys=IMAGE_KEYS):
     """
     Generate one numbered PNG (001_..., 002_...) for each entry.
-    Sheets are saved in out_dir/<interp_mode>/ (e.g. arcface-slerp or encoded-slerp),
-    so each interpolation mode gets its own folder.
-
-    entries : list of dicts with "morph_stem", "pose" and one image (path or PIL image)
-              for each name in `keys`
+    If the sheet already exists, nothing is done.
+    Returns the list of newly created files.
     """
     out_dir = Path(out_dir) / interp_mode
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -79,12 +79,31 @@ def export_sheets(entries, interp_mode, out_dir="comparisons", cols=5, cell=320,
     for n, entry in enumerate(entries, start=1):
         name = f"{entry['morph_stem']}_{entry['pose']}"
         slug = re.sub(r"[^\w\-]+", "_", name).strip("_")[:80] or "entry"
+
+        # Already generated (the numeric prefix may differ between runs)
+        if any(out_dir.glob(f"*_{slug}.png")):
+            continue
+
+        # Don't crash on missing source images
+        missing = [k for k in keys
+                   if not isinstance(entry[k], Image.Image) and not Path(entry[k]).is_file()]
+        if missing:
+            msg = f"[SHEET SKIPPED] {name}: missing images {missing}"
+            print(msg)
+            logger.warning(msg)
+            continue
+
         f = out_dir / f"{n:03d}_{slug}.png"
-        make_contact_sheet(
-            images=[entry[k] for k in keys],
-            labels=[k.replace("_", " ") for k in keys],
-            cols=cols, cell=cell, out=f,
-            title=f"{entry['morph_stem']} | pose: {entry['pose']}",
-        )
+        try:
+            make_contact_sheet(
+                images=[entry[k] for k in keys],
+                labels=[k.replace("_", " ") for k in keys],
+                cols=cols, cell=cell, out=f,
+                title=f"{entry['morph_stem']} | pose: {entry['pose']}",
+            )
+        except Exception:
+            logger.exception("Sheet failed for %s", name)
+            print(f"[SHEET FAILED] {name}")
+            continue
         created.append(f)
     return created

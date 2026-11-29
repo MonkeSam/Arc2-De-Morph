@@ -23,6 +23,7 @@ ALL_POSES = (1, 2, 3)
 poses = list(ALL_POSES) if args.pose == -1 else [args.pose]
 morph_dir = args.morphs
 original_dir = args.original
+threshold = args.threshold
 # Relative paths are resolved from this script's folder, like the child scripts (cwd=HERE) do
 output_root = HERE / args.output
 output_demorph = str(output_root / DEMORPH_SUBDIR)
@@ -53,10 +54,11 @@ STEPS = [("arc2face", demorph_cmd(pose), None) for pose in poses] + [("deepface"
                   "--original", original_dir,
                   "--extracted", str(Path(output_demorph) / algorithm_code(algorithm) / args.interp_mode),
                   "--algorithm", algorithm,
-                  "--output", stats_path
+                  "--output", stats_path,
+                  "--threshold",threshold
                   ], None),
 
-    ("deepface", ["python", "gate_check.py", "--csv", stats_path, "--output", str(output_root)], None),
+    ("deepface", ["python", "gate_check.py", "--csv", stats_path, "--output", output_root], None),
 ]
 
 def run_step(env, cmd, log_path=None):
@@ -82,6 +84,6 @@ def run_step(env, cmd, log_path=None):
 if __name__ == "__main__":
 
     for env, cmd, log_path in STEPS:
-        print(f"Running: {' '.join(cmd)}")
+        print(f"Running: {' '.join(map(str, cmd))}")
         run_step(env, cmd, log_path)
     print("Pipline closed")

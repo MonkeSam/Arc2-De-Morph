@@ -1,23 +1,75 @@
-from deepface import DeepFace
-import argparse, re, os, csv,logging
+import argparse, csv, hashlib, logging, os, re, traceback
 from collections import defaultdict
-from deepface.modules.demography import List
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+from deepface import DeepFace
+from deepface.modules import verification
 from common.utlis import *
 from common.const import *
 from common.compare_view import export_sheets
 
+MODEL = "ArcFace"
+DETECTOR = "mtcnn"
+# Always next to this script, regardless of the working directory
+EMB_DIR = Path(__file__).resolve().parent / "embeddings_cache"
 
-def get_stats(morphed_path,criminal,accomplice,demorph_criminal,demorph_accomplice,log_file):
+logger = logging.getLogger(__name__)
+
+
+# ----------------------------------------------------------------------------
+# Embeddings (memory cache for all images, disk cache for the fixed ones)
+# ----------------------------------------------------------------------------
+def _compute(path):
+    reps = DeepFace.represent(img_path=path, model_name=MODEL, detector_backend=DETECTOR)
+    return np.array([r["embedding"] for r in reps])
+
+def _is_fixed(path):
     '''
-    Analyzing  every combination distance with DeepFace.
+    True for images that never change between runs (morphs and originals).
+    FIXED_DIRS ends with a separator, so "/data/morphs_out" doesn't match "/data/morphs".
     '''
-    logging.basicConfig(
-        filename=log_file,
-        level=logging.ERROR,
-        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
-        encoding="utf-8",
-    )
-    logger = logging.getLogger(__name__)
+    return os.path.abspath(path).startswith(FIXED_DIRS)
+
+
+def _cache_file(path):
+    key = f"{os.path.abspath(path)}|{MODEL}|{DETECTOR}"
+    h = hashlib.sha1(key.encode()).hexdigest()[:12]
+    return EMB_DIR / f"{Path(path).stem}_{h}.npy"
+
+
+@lru_cache(maxsize=None)
+def get_embeddings(path):
+    '''
+    Returns the embeddings (n_faces x 512) of an image.
+    Lookup order: memory -> disk (fixed images only) -> DeepFace.represent.
+    '''
+    if not _is_fixed(path):                  # demorphed: memory cache only
+        return _compute(path)
+
+    f = _cache_file(path)
+    if f.is_file():
+        try:
+            return np.load(f)
+        except Exception:                    # corrupted file: recompute
+            pass
+
+    emb = _compute(path)
+    EMB_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f"{f.stem}.{os.getpid()}.tmp.npy")
+    np.save(tmp, emb)
+    os.replace(tmp, f)                       # atomic write
+    return emb
+
+
+
+
+
+def get_stats(morphed_path, criminal, accomplice, demorph_criminal, demorph_accomplice, threshold):
+    '''
+    Analyzing every combination distance with DeepFace embeddings.
+    '''
     compare = {
         "A_vs_C": (accomplice, criminal),
         "M_vs_C": (morphed_path, criminal),
@@ -28,35 +80,36 @@ def get_stats(morphed_path,criminal,accomplice,demorph_criminal,demorph_accompli
         "DA_vs_A": (demorph_accomplice, accomplice)
     }
     results = {}
-    for c in compare:
+    for c, (p1, p2) in compare.items():
         try:
-            stats : dict = DeepFace.verify(img1_path = compare[c][0],
-                img2_path = compare[c][1],
-                model_name="ArcFace",
-                detector_backend ='mtcnn',
-                threshold=THRESHOLD
-            )
-            results[c] = stats
+            emb1 = get_embeddings(p1)[0]
+            emb2 = get_embeddings(p2)[0]
+            d = float(verification.find_cosine_distance(emb1, emb2))
+            results[c] = {"distance": d, "verified": d <= threshold}
         except ValueError as e:
-            message = f"{e} calculating {c} with img1_path = {compare[c][0]} and img2_path = {compare[c][1]}"
+            message = f"{e} calculating {c} with img1_path = {p1} and img2_path = {p2}"
             print(message)
             logger.error(message)
 
     return results
 
+
+# ----------------------------------------------------------------------------
+# CSV helpers
+# ----------------------------------------------------------------------------
 def load_done(output_file):
     '''
-    Returns the morph files that are already listed in the CSV file.
+    Returns the (morph, pose) pairs that are already listed in the CSV file.
     '''
     if not os.path.exists(output_file) or os.path.getsize(output_file) == 0:
         return set()
     done = set()
     with open(output_file, newline="") as f:
         for row in csv.DictReader(f):
-
-            if row.get("morph") and row.get(FIELDS[-1]) not in (None, ""):
-                done.add(row["morph"])
+            if row.get("morph") and row.get("pose") not in (None, ""):
+                done.add((row["morph"], str(row["pose"])))
     return done
+
 
 def init_csv(output_file):
     '''
@@ -87,28 +140,33 @@ def append_row(entry, output_file):
         csv.DictWriter(f, fieldnames=FIELDS).writerow(row)
 
 
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
 parser = argparse.ArgumentParser(description="Demorphed distance")
-parser = add_common_args(parser,"./distance_stats/","Output directory for stats.csv")
+parser = add_common_args(parser, "./distance_stats/", "Output directory for stats.csv")
 parser.add_argument("--extracted", type=str, required=True, help="Directory of the extracted images")
 args = parser.parse_args()
 
 ALGORITHM = algorithm_code(args.algorithm)
+threshold = args.threshold
+interp_mode = Path(args.extracted).name   # "arcface-slerp" or "encoded-slerp"
+FIXED_DIRS = tuple(os.path.join(os.path.abspath(d), "") for d in (args.morphs, args.original))
 
-inv_pattern   = re.compile(r"^INV_(M_.+)_REMOVED_([^_-]+)-([^_]+)\.png$")
-
+# Demorphed images grouped by (morph stem, pose)
 inv_by_stem = defaultdict(list)
 for name in sorted(os.listdir(args.extracted)):
     m = INV_PATTERN.match(name)
     if m:
         stem, removed_subj, pose = m["stem"], m["subject"], m["pose"]
-        inv_by_stem[(stem,pose)].append({"path": os.path.join(args.extracted,name),"removed":removed_subj})
+        inv_by_stem[(stem, pose)].append({"path": os.path.join(args.extracted, name), "removed": removed_subj})
 
-MORPH_RE = morph_pattern(ALGORITHM)
-paths = []
 '''
-For each morphed image are extracted usefull data to identify subjects,
+For each morphed image are extracted useful data to identify subjects,
 then for each pose are stored paths and names needed for image analysis.
 '''
+MORPH_RE = morph_pattern(ALGORITHM)
+paths = []
 for name in sorted(os.listdir(args.morphs)):
     m = MORPH_RE.match(name)
     if not m:
@@ -117,51 +175,49 @@ for name in sorted(os.listdir(args.morphs)):
     crim_id = subject_id(m["criminal"])
     acc_id = subject_id(m["accomplice"])
 
-    inv_files = {}
     for pose in POSES:
-        inv_files[pose] = inv_by_stem.get((stem,pose), [])
         criminal = original_name(crim_id, pose)
         accomplice = original_name(acc_id, pose)
 
-
-        by_subject = {f["removed"]: f["path"] for f in inv_files[pose]}
+        by_subject = {f["removed"]: f["path"] for f in inv_by_stem.get((stem, pose), [])}
         if crim_id not in by_subject or acc_id not in by_subject:
             print(f"[SKIPPED] {name}: pose {pose} missing ")
             continue
-
-        demorphed_criminal = by_subject[acc_id]     # immagine in cui il complice è stato rimosso
-        demorphed_accomplice = by_subject[crim_id]  # immagine in cui il criminale è stato rimosso
 
         paths.append({
             "morph_stem": stem,
             "pose": pose,
             "morphed": os.path.join(args.morphs, name),
-            "criminal": os.path.join(args.original,criminal),
-            "accomplice": os.path.join(args.original,accomplice),
-            "demorphed_criminal": demorphed_criminal,
-            "demorphed_accomplice": demorphed_accomplice
+            "criminal": os.path.join(args.original, criminal),
+            "accomplice": os.path.join(args.original, accomplice),
+            "demorphed_criminal": by_subject[acc_id],     # accomplice removed
+            "demorphed_accomplice": by_subject[crim_id],  # criminal removed
         })
-    if not inv_files:
-        continue
-interp_mode = Path(args.extracted).name   # "arcface-slerp" or "encoded-slerp"
-export_sheets(paths, interp_mode, out_dir=Path(args.output).parent / "comparisons")
-fname =f"stats_{os.path.basename(os.path.normpath(args.extracted))}_{ALGORITHM}"
-log_file = os.path.join(args.output ,f"LOG_{fname}.log")
+
+fname = f"stats_{os.path.basename(os.path.normpath(args.extracted))}_{ALGORITHM}"
+log_file = os.path.join(args.output, f"LOG_{fname}.log")
 out_file = os.path.join(args.output, fname + ".csv")
+
+os.makedirs(args.output, exist_ok=True)
+logging.basicConfig(
+    filename=log_file,
+    level=logging.ERROR,
+    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+    encoding="utf-8",
+)
+
 init_csv(out_file)
 done = load_done(out_file)
-print(f"{len(done)} morph analyzed, {len(paths) - len(done)} not analyzed")
+todo = [p for p in paths if (p["morph_stem"], str(p["pose"])) not in done]
+print(f"{len(paths) - len(todo)} (morph, pose) analyzed, {len(todo)} not analyzed")
 
 '''
 Every stored data (paths and names) are passed to the analysis function and the results
 will be stored in a .csv file appending stats returned.
 '''
-for p in paths:
-    if p["morph_stem"] in done:
-        continue
-
-    stats = get_stats(p["morphed"] ,p["criminal"], p["accomplice"],
-                        p["demorphed_criminal"], p["demorphed_accomplice"],log_file)
+for p in todo:
+    stats = get_stats(p["morphed"], p["criminal"], p["accomplice"],
+                      p["demorphed_criminal"], p["demorphed_accomplice"], threshold)
     append_row({
         "morph": p["morph_stem"],
         "pose": p["pose"],
@@ -169,3 +225,12 @@ for p in paths:
         "accomplice": os.path.splitext(os.path.basename(p["accomplice"]))[0],
         "stats": stats,
     }, out_file)
+
+print(f"Embedding cache: {get_embeddings.cache_info()}")
+
+# Generating comparison views: a failure here must not affect the statistics
+try:
+    export_sheets(paths, interp_mode, out_dir=Path(args.output).parent / "comparisons" / ALGORITHM)
+except Exception:
+    logger.exception("export_sheets failed")
+    traceback.print_exc()
