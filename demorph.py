@@ -132,35 +132,35 @@ def run_example(img_file, ref_img_file):
     return generate_image(img_file, ref_img_file, 25, 3, 23, 2, False)
 
 
-def run_emoca(img, ref_img):
-
-    img_dict = preprocess_for_emoca(img, face_detector)
-    img_dict['image'] = img_dict['image'].unsqueeze(0).to(device)
-    with torch.no_grad():
-        codedict = emoca_model.encode(img_dict, training=False)
-
-    bbox, bbox_type, landmarks = face_detector.run(np.array(ref_img.convert('RGB')), with_landmarks=True)
+def run_emoca(morphed_img):
+    bbox, bbox_type, landmarks = face_detector.run(np.array(morphed_img.convert('RGB')), with_landmarks=True)
     if len(bbox) == 0:
-        raise gr.Error(f"Face detection failed in reference image! Please try with another reference image.")
-    if len(bbox)>1:   # select largest face
+        raise ValueError("Face detection failed in morphed image!")
+    if len(bbox) > 1:
         sizes = [(b[2]-b[0])*(b[3]-b[1]) for b in bbox]
-        idx = np.argmax(sizes)
-        lmks = landmarks[idx]
+        lmks = landmarks[np.argmax(sizes)]
     else:
         lmks = landmarks[0]
-    ref_img_aligned = image_align(ref_img.copy(), lmks, output_size=512)
+
+    ref_img_aligned = image_align(morphed_img.copy(), lmks, output_size=512)
     ref_img_dict = preprocess_for_emoca(ref_img_aligned, face_detector)
     ref_img_dict['image'] = ref_img_dict['image'].unsqueeze(0).to(device)
+
     with torch.no_grad():
         ref_codedict = emoca_model.encode(ref_img_dict, training=False)
-        ref_codedict['shapecode'] = codedict['shapecode'].clone()
-        ref_codedict['detailcode'] = codedict['detailcode'].clone()
         tform = ref_img_dict['tform'].unsqueeze(0).to(device)
         tform = torch.inverse(tform).transpose(1, 2)
-        visdict = emoca_model.decode(ref_codedict, training=False, render_orig=True, original_image=ref_img_dict['original_image'].unsqueeze(0).to(device), tform=tform)
+        visdict = emoca_model.decode(
+            ref_codedict,
+            training=False,
+            render_orig=True,
+            original_image=ref_img_dict['original_image'].unsqueeze(0).to(device),
+            tform=tform
+        )
 
-    cond_img = Image.fromarray(((visdict['normal_images'][0]*0.5+0.5).clamp(0,1).permute(1,2,0).cpu().numpy()*255).astype(np.uint8))
-
+    cond_img = Image.fromarray(
+        ((visdict['normal_images'][0] * 0.5 + 0.5).clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
+    )
     return ref_img_aligned, cond_img
 
 def generate_image(morphed_path, remove_path, num_steps, guidance_scale, seed, num_images, use_lcm, interp_mode):
@@ -223,7 +223,7 @@ def generate_image(morphed_path, remove_path, num_steps, guidance_scale, seed, n
 
     # pose extraction with EMOCA
     print("Getting pose...")
-    ref_img_a, cond_img = run_emoca(open_img(remove_path), open_img(morphed_path))
+    ref_img_a, cond_img = run_emoca(open_img(morphed_path))
 
     generator = torch.Generator(device=device).manual_seed(seed)
 
