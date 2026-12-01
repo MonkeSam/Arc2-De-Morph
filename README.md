@@ -54,6 +54,7 @@ Note:
 - By default, the `--pose` flag is set to `-1`, so each face is extracted using every available pose (11, 12, 13).
 - The orchestrator runs each script in its own environment.
 
+
 #### Output
 By default, output is organized as the following example
 ```bash
@@ -61,6 +62,7 @@ Arc2DeMorph/
 ├── comparisons
 │   ├── CXX
 │   └── CYY
+├── embeddings_cache
 ├── distance_stats
 │   ├── LOG_stats_arcface-slerp_CXX.log
 │   ├── LOG_stats_encoded-slerp_CXX.log
@@ -110,7 +112,9 @@ It is possible to specify the verification threshold using `--threshold`; the de
 ##### Output
 By default, statistics `.csv` are generated in `./distance_stats/` directory.
 
-Due to repeated feature extraction on same images, in `./embedding_cache/` are saved images embedding to make faster the DeepFace identity verification.
+Due to repeated feature extraction on same images, inside the generation directory (by default `Arc2DeMorph`) named `embedding_cache` are saved images embedding to make faster identity verification.
+
+
 #### Gate check
 
 > Execution must take place in the DeepFace environment.
@@ -120,3 +124,39 @@ Run a summary using the statistics saved in the `.csv` files.
 ```bash
 python gate_check.py --csv <distance_stats_path> --output <output_directory>
 ```
+
+### Comparison tool
+Provides side-by-side views of the sheets written by `distance.py` in `<root>/comparisons/C<XX>/<interp_mode>/`, stacking the same morph across generations or algorithms.
+
+![Comparison Views](assets/compare_server_demo.png) Tool example view.
+
+#### Usage
+Each argument is a set of sheets to compare, shown in the order given:
+
+```bash
+# same generation, different algorithms
+python common/compare_server.py generationA/comparisons/C01 generationA/comparisons/C02
+
+# different generations, same algorithm
+python common/compare_server.py generationA/comparisons/C01 generationB/comparisons/C01
+```
+
+Sheets are paired by name, ignoring the numeric prefix and the algorithm code. If the rest of the name differs between sets, use `--loose` to pair by criminal, accomplice and pose only. `--algorithm XX` and `--interp MODE` filter the sets.
+
+Navigate with `←` / `→`, search with `/`. Distances and verified flags are read from `distance_stats/`, and values that differ between sets get a yellow border (the *Solo discordanti* checkbox shows only those morphs).
+
+#### Remote machine
+On the remote machine, in the folder that contains the roots:
+
+```bash
+python viewer.py generationA/comparisons/C01 generationB/comparisons/C01
+python -m http.server 8000 --bind 127.0.0.1
+```
+
+On your PC:
+
+```bash
+ssh -L 8000:localhost:8000 user@machine
+```
+
+Then open `http://localhost:8000/viewer.html`.
