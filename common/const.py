@@ -1,5 +1,7 @@
 POSES = ("11", "12", "13")
 THRESHOLD = 0.5143
+STATS_SUBDIR = "distance_stats"
+CACHE_SUBDIR = "embeddings_cache"
 LABELS = ("A_vs_C", "M_vs_C", "M_vs_A", "DC_vs_A", "DC_vs_C", "DA_vs_C", "DA_vs_A")
 
 def column(label: str, kind: str = "distance") -> str:
