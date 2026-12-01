@@ -12,8 +12,6 @@ from common.compare_view import export_sheets
 
 MODEL = "ArcFace"
 DETECTOR = "mtcnn"
-# Always next to this script, regardless of the working directory
-EMB_DIR = Path(__file__).resolve().parent / "embeddings_cache"
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +20,7 @@ logger = logging.getLogger(__name__)
 # Embeddings (memory cache for all images, disk cache for the fixed ones)
 # ----------------------------------------------------------------------------
 def _compute(path):
-    reps = DeepFace.represent(img_path=path, model_name=MODEL, detector_backend=DETECTOR)
+    reps = DeepFace.represent(img_path=path, model_name=MODEL, detector_backend=DETECTOR, normalization="ArcFace")
     return np.array([r["embedding"] for r in reps])
 
 def _is_fixed(path):
@@ -151,6 +149,8 @@ args = parser.parse_args()
 ALGORITHM = algorithm_code(args.algorithm)
 threshold = args.threshold
 interp_mode = Path(args.extracted).name   # "arcface-slerp" or "encoded-slerp"
+# Cache next to distance_stats: one cache per generation
+EMB_DIR = Path(args.output).parent / CACHE_SUBDIR
 FIXED_DIRS = tuple(os.path.join(os.path.abspath(d), "") for d in (args.morphs, args.original))
 
 # Demorphed images grouped by (morph stem, pose)
