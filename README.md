@@ -107,7 +107,7 @@ Flags
 ```bash
 python distance.py --morphs <morphed_imgs_path> --original <original_imgs_path> --algorithm <algorithm_code> --extracted <extracted_imgs_path> --output <output_path>
 ```
-It is possible to specify the verification threshold using `--threshold`; the default value is `0.5143`.
+It is possible to specify the verification threshold using `--threshold`; the default value is `0.748748`.
 
 ##### Output
 By default, statistics `.csv` are generated in `./distance_stats/` directory.
