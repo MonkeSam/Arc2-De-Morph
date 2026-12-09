@@ -4,24 +4,46 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from deepface import DeepFace
-from deepface.modules import verification
+import cv2
+from insightface.app import FaceAnalysis
 from common.utlis import *
 from common.const import *
 from common.compare_view import export_sheets
 
-MODEL = "ArcFace"
-DETECTOR = "mtcnn"
+# MODEL = "ArcFace"
+# DETECTOR = "mtcnn"
+
+MODEL = "buffalo_l"
+DETECTOR = "scrfd"
 
 logger = logging.getLogger(__name__)
 
+_face_app = None
+
+
+def _get_face_app():
+    global _face_app
+    if _face_app is None:
+        _face_app = FaceAnalysis(
+            name=MODEL,
+            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
+        _face_app.prepare(ctx_id=0, det_size=(320, 320))
+    return _face_app
 
 # ----------------------------------------------------------------------------
 # Embeddings (memory cache for all images, disk cache for the fixed ones)
 # ----------------------------------------------------------------------------
 def _compute(path):
-    reps = DeepFace.represent(img_path=path, model_name=MODEL, detector_backend=DETECTOR, normalization="ArcFace")
-    return np.array([r["embedding"] for r in reps])
+    img = cv2.imread(path)
+    if img is None:
+        raise ValueError(f"Could not read image at {path}")
+    faces = _get_face_app().get(img)
+    if not faces:
+        raise ValueError(f"Face could not be detected in {path}")
+   # Sort by bounding box area (descending) to avoid small false positives
+    faces.sort(key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]), reverse=True)
+    return np.array([f.normed_embedding for f in faces])
 
 def _is_fixed(path):
     '''
@@ -82,7 +104,7 @@ def get_stats(morphed_path, criminal, accomplice, demorph_criminal, demorph_acco
         try:
             emb1 = get_embeddings(p1)[0]
             emb2 = get_embeddings(p2)[0]
-            d = float(verification.find_cosine_distance(emb1, emb2))
+            d = float(1.0 - np.dot(emb1, emb2) / (np.linalg.norm(emb1) * np.linalg.norm(emb2)))
             results[c] = {"distance": d, "verified": d <= threshold}
         except ValueError as e:
             message = f"{e} calculating {c} with img1_path = {p1} and img2_path = {p2}"

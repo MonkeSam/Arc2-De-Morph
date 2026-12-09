@@ -26,7 +26,7 @@ Face analysis requires [DeepFace](https://github.com/serengil/deepface) and a ne
 ```bash
 conda create -n deepface
 conda activate deepface
-pip install insightface onnxruntime-gpu
+pip install insightface onnxruntime-gpu 
 pip install pandas # we use pandas to analyze DeepFace results
 ```
 
