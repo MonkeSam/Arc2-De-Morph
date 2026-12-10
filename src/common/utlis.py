@@ -1,14 +1,21 @@
-from _paths import resolve_output_dir
-import re,argparse
+import argparse
+import re
 from pathlib import Path
 
+from common._paths import resolve_output_dir
 from common.const import THRESHOLD
 
-def add_common_args(parser,output_dir: str = ".", output_help: str = "Output directory",
-                    output_required: bool = True):
-    """Common argument  in demorph.py and distance.py."""
+
+def add_common_args(
+    parser,
+    output_dir: str = ".",
+    output_help: str = "Output directory",
+    output_required: bool = True,
+):
+    """Common argument in demorph.py and distance.py."""
+
     def two_digits(value: str) -> str:
-        '''Algorithm code format check.'''
+        """Algorithm code format check."""
         if not re.fullmatch(r"\d{2}", value):
             raise argparse.ArgumentTypeError(
                 f"'{value}' invalid value: only 2 digits are needed"
@@ -17,7 +24,7 @@ def add_common_args(parser,output_dir: str = ".", output_help: str = "Output dir
 
     parser.add_argument("--morphs", type=str, required=True, help="Directory of the morphed images")
     parser.add_argument("--original", type=str, required=True, help="Directory of the original images")
-    parser.add_argument("--threshold", type=float,default= THRESHOLD, help="Similarity threshold")
+    parser.add_argument("--threshold", type=float, default=THRESHOLD, help="Similarity threshold")
     parser.add_argument(
         "--output",
         type=resolve_output_dir,
@@ -26,13 +33,17 @@ def add_common_args(parser,output_dir: str = ".", output_help: str = "Output dir
         help=output_help,
     )
     parser.add_argument(
-        "--algorithm", type=two_digits, required=True,
+        "--algorithm",
+        type=two_digits,
+        required=True,
         help="Select images generated with a specific algorithm, must be algorithm integer code for 'CXX'",
     )
     return parser
 
+
 def algorithm_code(n: int) -> str:
     return f"C{n}"
+
 
 def morph_pattern(algorithm: str) -> re.Pattern:
     """M_<criminal>_<accomplice>_C<XX>_<...>.png  (gruppi: stem, criminal, accomplice)."""
@@ -42,12 +53,14 @@ def morph_pattern(algorithm: str) -> re.Pattern:
 
 
 def subject_id(raw: str) -> str:
-    """Get face id,splitting id from face pose."""
+    """Get face id, splitting id from face pose."""
     return raw.split("-")[0]
 
+
 def original_name(subject: str, pose: str) -> str:
-    """Get face name in specific pose"""
+    """Get face name in specific pose."""
     return f"{subject_id(subject)}-{pose}.jpg"
+
 
 def inv_name(morph_stem: str, removed_stem: str) -> str:
     """Return demorph filename."""
@@ -58,8 +71,14 @@ INV_PATTERN = re.compile(
     r"^INV_(?P<stem>M_.+)_REMOVED_(?P<subject>[^_-]+)-(?P<pose>[^_]+)\.png$"
 )
 
+INV_SELF_PATTERN = re.compile(
+    r"^INV_(?P<subj>[^_-]+)-(?P<t_pose>\d+)_REMOVED_(?P<r_subj>[^_-]+)-(?P<r_pose>\d+)\.png$"
+)
+
+
 def stem_of(path) -> str:
     return Path(path).stem
+
 
 def extracted_dir(base, algorithm: str, interp_mode: str) -> Path:
     """demorph.py output directory."""

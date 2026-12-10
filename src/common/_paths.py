@@ -2,11 +2,12 @@ import os
 import sys
 from pathlib import Path
 
-SRC_DIR = Path(__file__).resolve().parent
+COMMON_DIR = Path(__file__).resolve().parent
+SRC_DIR = COMMON_DIR.parent
 ROOT = SRC_DIR.parent
 OUTPUTS_DIR = SRC_DIR / "outputs"
 
-for p in (str(ROOT), str(SRC_DIR)):
+for p in (str(ROOT), str(SRC_DIR), str(COMMON_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 

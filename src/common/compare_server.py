@@ -1,27 +1,7 @@
 #!/usr/bin/env python3
 """
-viewer.py - generate a viewer.html that places comparison sheets of different
-generations and/or algorithms side by side.
-
-Expected layout for each generation (the one produced by distance.py):
-    <root>/comparisons/C<XX>/<interp_mode>/NNN_<slug>.png
-    <root>/distance_stats/stats_<interp_mode>_C<XX>.csv      (optional)
-
-Sheets are paired by <slug>, i.e. by file name without the numeric NNN_ prefix
-(the prefix may change from run to run, the slug does not). The algorithm code
-inside the slug is ignored, so sheets of different algorithms can be paired too.
-
-Each argument is a set of sheets to compare. It may point at any of these levels:
-    <root>                              every comparisons/C<XX>/<interp_mode>
-    <root>/comparisons                  same
-    <root>/comparisons/C<XX>            every <interp_mode> of that algorithm
-    <root>/comparisons/C<XX>/<interp>   one single set of sheets
-
-Examples (run from the folder that contains the roots, paths are relative):
-    python viewer.py genA/comparisons/C01 genA/comparisons/C02   # algorithm vs algorithm
-    python viewer.py genA/comparisons/C01 genB/comparisons/C01   # generation vs generation
-    python viewer.py genA genB --algorithm 01 --interp encoded-slerp
-    python -m http.server 8000 --bind 127.0.0.1      # then: ssh -L 8000:localhost:8000 ...
+compare_server.py - generate a viewer.html that places comparison sheets of different
+generations, algorithms or interpolation modes side by side (for both morphs and bonafide).
 """
 import argparse
 import csv
@@ -32,51 +12,63 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-LABELS = ("A_vs_C", "M_vs_C", "M_vs_A", "DC_vs_A", "DC_vs_C", "DA_vs_C", "DA_vs_A")
-SHOWN = LABELS[1:]  # A_vs_C does not depend on the generation
+MORPH_LABELS = ("A_vs_C", "M_vs_C", "M_vs_A", "DC_vs_A", "DC_vs_C", "DA_vs_C", "DA_vs_A")
+MORPH_SHOWN = MORPH_LABELS[1:]
+BONAFIDE_LABELS = ("T_vs_R", "D_vs_T", "D_vs_R")
+ALL_LABELS = MORPH_LABELS + BONAFIDE_LABELS
 
-# M_<criminal>_<accomplice>_C<XX>_<...>: the algorithm code follows the two subject ids
+ALGO_DIR_RE = re.compile(r"^(C\d{2}|BONAFIDE)$")
 ALGO_RE = re.compile(r"^(M_[^_]+_[^_]+)_C\d{2}_")
 LOOSE_RE = re.compile(r"^(M_[^_]+_[^_]+)_CXX_.*_(\d+)$")
 
 
 def slug(morph, pose):
-    """Same rule as compare_view.export_sheets (including the 80-character truncation)."""
     return re.sub(r"[^\w\-]+", "_", f"{morph}_{pose}").strip("_")[:80] or "entry"
 
 
+def slug_str(raw: str) -> str:
+    return re.sub(r"[^\w\-]+", "_", raw).strip("_")[:80] or "entry"
+
+
 def pair_key(key, loose=False):
-    """
-    Pairing key: the algorithm code is replaced by CXX (same length, so truncation is
-    unaffected). With loose=True only criminal, accomplice and pose are kept, which
-    pairs sheets whose part after the algorithm code differs between generations.
-    """
     key = ALGO_RE.sub(r"\1_CXX_", key)
     if loose:
         m = LOOSE_RE.match(key)
-        if m:  # if the pose was cut off by the truncation, keep the full key
+        if m:
             key = f"{m[1]}_{m[2]}"
     return key
 
 
+def _normalize_algo_filter(algo: str | None) -> str | None:
+    if not algo:
+        return None
+    up = algo.strip().upper()
+    if up == "BONAFIDE":
+        return "BONAFIDE"
+    if up.startswith("C") and re.fullmatch(r"C\d{2}", up):
+        return up
+    return f"C{algo.strip()}"
+
+
 def find_generations(path, algo, interp):
-    """Return the sets of sheets (one per comparisons/C<XX>/<interp> folder) found under path."""
     p = Path(path)
+    target_algo = _normalize_algo_filter(algo)
+
     if any(p.glob("*.png")):
         dirs = [p]
     elif p.name == "comparisons":
-        dirs = p.glob("C*/*")
-    elif re.fullmatch(r"C\d{2}", p.name):
+        dirs = p.glob("*/*")
+    elif ALGO_DIR_RE.fullmatch(p.name):
         dirs = p.glob("*")
     else:
-        dirs = p.glob("comparisons/C*/*")
+        dirs = p.glob("comparisons/*/*")
 
     gens = []
     for d in sorted(dirs):
         d = Path(os.path.abspath(d))
-        if not d.is_dir() or not re.fullmatch(r"C\d{2}", d.parent.name):
+        if not d.is_dir() or not ALGO_DIR_RE.fullmatch(d.parent.name):
             continue
-        if algo and d.parent.name != f"C{algo}":
+        if target_algo and d.parent.name != target_algo:
             continue
         if interp and d.name != interp:
             continue
@@ -92,11 +84,17 @@ def read_stats(gen, loose):
     with open(f, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             st = {}
-            for lab in LABELS:
+            for lab in ALL_LABELS:
                 d = row.get(f"{lab}_distance", "")
                 if d != "":
                     st[lab] = [round(float(d), 4), row.get(f"{lab}_verified") == "True"]
-            out[pair_key(slug(row["morph"], row["pose"]), loose)] = st
+            if "morph" in row and "pose" in row:
+                k = pair_key(slug(row["morph"], row["pose"]), loose)
+            elif "pair" in row:
+                k = slug_str(row["pair"])
+            else:
+                continue
+            out[k] = st
     return out
 
 
@@ -260,15 +258,18 @@ render();
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Viewer HTML per confrontare comparison di generazioni/algoritmi diversi")
-    ap.add_argument("paths", nargs="+",
-                    help="Cosa confrontare: <root>, <root>/comparisons, <root>/comparisons/C<XX> "
-                         "oppure <root>/comparisons/C<XX>/<interp>")
-    ap.add_argument("--algorithm", help="Solo questo algoritmo, 2 cifre (es. 01)")
+    ap = argparse.ArgumentParser(
+        description="Viewer HTML per confrontare comparison di generazioni/algoritmi diversi (morph e bonafide)"
+    )
+    ap.add_argument(
+        "paths",
+        nargs="+",
+        help="Cosa confrontare: <root>, <root>/comparisons, <root>/comparisons/<ALGO> "
+             "oppure <root>/comparisons/<ALGO>/<interp>",
+    )
+    ap.add_argument("--algorithm", help="Solo questo algoritmo: 2 cifre (es. 01) oppure bonafide")
     ap.add_argument("--interp", help="Solo questo interp_mode (es. encoded-slerp)")
-    ap.add_argument("--loose", action="store_true",
-                    help="Accoppia solo per criminal, accomplice e posa, ignorando il resto del nome "
-                         "(utile se la parte dopo C<XX> cambia tra generazioni o algoritmi)")
+    ap.add_argument("--loose", action="store_true")
     ap.add_argument("--out", default="viewer.html", help="File HTML di output (default: viewer.html)")
     args = ap.parse_args()
 
@@ -276,7 +277,7 @@ def main():
     for r in args.paths:
         found = find_generations(r, args.algorithm, args.interp)
         if not found:
-            print(f"[WARN] nessuna cartella comparisons/C<XX>/<interp>/ con sheet in {r}", file=sys.stderr)
+            print(f"[WARN] nessuna cartella comparisons/<ALGO>/<interp>/ con sheet in {r}", file=sys.stderr)
         gens += found
     if len(gens) < 2:
         print("[WARN] meno di due set di sheet: non c'e' nulla da confrontare", file=sys.stderr)
@@ -287,28 +288,40 @@ def main():
     labels = [f"{g['root'].name} / {g['algo']} / {g['interp']}" for g in gens]
 
     entries, outside, dupes = {}, False, 0
+    present_labels = set()
     for gi, g in enumerate(gens):
         stats = read_stats(g, args.loose)
+        for st in stats.values():
+            present_labels.update(st.keys())
         for f in sorted(g["dir"].glob("*.png")):
             key = pair_key(re.sub(r"^\d+_", "", f.stem), args.loose)
-            e = entries.setdefault(key, {"key": key, "img": [None] * len(gens),
-                                         "st": [None] * len(gens)})
+            e = entries.setdefault(
+                key,
+                {"key": key, "img": [None] * len(gens), "st": [None] * len(gens)},
+            )
             if e["img"][gi]:
-                dupes += 1  # two sheets of the same set share a key: the later one wins
+                dupes += 1
             rel = Path(os.path.relpath(f, out.parent)).as_posix()
             outside |= rel.startswith("..")
             e["img"][gi] = quote(rel)
             e["st"][gi] = stats.get(key)
 
     if dupes:
-        print(f"[WARN] {dupes} sheet con la stessa chiave nello stesso set: ne resta una sola. "
-              "Con --loose succede se il nome dopo C<XX> distingue sheet diverse.", file=sys.stderr)
+        print(
+            f"[WARN] {dupes} sheet con la stessa chiave nello stesso set: ne resta una sola.",
+            file=sys.stderr,
+        )
     if outside:
-        print("[WARN] alcune immagini sono fuori dalla cartella di viewer.html: "
-              "http.server non le serve. Spostati in una cartella genitore comune "
-              "o usa dei symlink.", file=sys.stderr)
+        print(
+            "[WARN] alcune immagini sono fuori dalla cartella di viewer.html: "
+            "http.server non le serve. Salva viewer.html in una cartella genitore comune.",
+            file=sys.stderr,
+        )
 
-    data = {"gens": labels, "shown": list(SHOWN), "entries": [entries[k] for k in sorted(entries)]}
+    candidate_order = MORPH_SHOWN + BONAFIDE_LABELS
+    shown = [lab for lab in candidate_order if lab in present_labels] or list(MORPH_SHOWN)
+
+    data = {"gens": labels, "shown": shown, "entries": [entries[k] for k in sorted(entries)]}
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(PAGE.replace("__DATA__", payload), encoding="utf-8")
