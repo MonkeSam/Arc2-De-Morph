@@ -2,9 +2,17 @@ import common._paths
 import argparse
 from contextlib import nullcontext
 from pathlib import Path
+import re
+import shutil
+import matplotlib
+
+if "get_ipython" not in globals():
+    matplotlib.use("Agg")
+
+from matplotlib.axes import Axes
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 
 from common._paths import resolve_output_dir
 from common.const import column, THRESHOLD
@@ -16,8 +24,12 @@ DEMORPH_VERIFY = [column(k, "verified") for k in ["DA_vs_A", "DC_vs_C"]]
 TARGET_KEYS = ["DA_vs_A", "DC_vs_C"]
 TARGET_DIST_COLS = {k: column(k, "distance") for k in TARGET_KEYS}
 
+BONAFIDE_KEYS = ["T_vs_R", "D_vs_R", "D_vs_T"]
 BONAFIDE_GATE_COLS = [column(k, "verified") for k in ["T_vs_R", "D_vs_R"]]
 BONAFIDE_EFF_COLS = [column(k, "verified") for k in ["D_vs_T"]]
+BONAFIDE_DIST_COLS = {k: column(k, "distance") for k in BONAFIDE_KEYS}
+
+PANEL_PALETTE = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf"]
 
 
 def _resolve_path(raw_path: str | Path) -> Path:
@@ -29,31 +41,68 @@ def _resolve_path(raw_path: str | Path) -> Path:
 
 
 def resolve_csv_inputs(raw_csv: str | Path) -> tuple[list[Path], Path]:
-    """Accept either a directory of CSVs or a single CSV file."""
+    """Accept a CSV file, a CSV directory, or an experiment directory with distance_stats/."""
     target = _resolve_path(raw_csv)
     if target.is_file() and target.suffix.lower() == ".csv":
-        base_dir = (
+        exp_dir = (
             target.parent.parent
             if target.parent.name == "distance_stats"
             else target.parent
         )
-        return [target], base_dir
+        return [target], exp_dir
     if target.is_dir():
-        return sorted(target.glob("*.csv")), target.parent
+        direct_csvs = sorted(target.glob("*.csv"))
+        if direct_csvs:
+            exp_dir = target.parent if target.name == "distance_stats" else target
+            return direct_csvs, exp_dir
+        nested_stats = target / "distance_stats"
+        if nested_stats.is_dir():
+            nested_csvs = sorted(nested_stats.glob("*.csv"))
+            if nested_csvs:
+                return nested_csvs, target
+        return [], target.parent if target.name == "distance_stats" else target
     raise FileNotFoundError(f"CSV file or directory not found: {target}")
 
 
-def resolve_output_file(raw_output: str | Path | None, default_dir: Path) -> Path:
-    """Resolve output path from omitted value, filename, directory, or full file path."""
+def prepare_summary_dir(
+    raw_output: str | Path | None, exp_dir: Path
+) -> tuple[Path, Path, Path]:
+    """Create (or overwrite) stats_summary/ containing gate_result.md and plots/."""
     if raw_output is None:
-        return default_dir / "gate_result.md"
+        summary_dir = exp_dir / "stats_summary"
+        md_name = "gate_result.md"
+    else:
+        out_arg = Path(raw_output)
+        if out_arg.suffix.lower() == ".md":
+            summary_dir = (
+                exp_dir / "stats_summary"
+                if (not out_arg.is_absolute() and out_arg.parent == Path("."))
+                else _resolve_path(out_arg).parent
+            )
+            md_name = out_arg.name
+        else:
+            summary_dir = (
+                exp_dir / out_arg.name
+                if (not out_arg.is_absolute() and out_arg.parent == Path("."))
+                else _resolve_path(out_arg)
+            )
+            md_name = "gate_result.md"
 
-    out_arg = Path(raw_output)
-    if not out_arg.is_absolute() and out_arg.parent == Path(".") and out_arg.suffix:
-        return default_dir / out_arg.name
+    if summary_dir.exists():
+        shutil.rmtree(summary_dir)
 
-    resolved = _resolve_path(out_arg)
-    return resolved if resolved.suffix else resolved / "gate_result.md"
+    plots_dir = summary_dir / "plots"
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    return summary_dir, summary_dir / md_name, plots_dir
+
+
+def parse_generation_meta(csv_name: str) -> tuple[str, str]:
+    """Extract (interp_mode, source_type) from filenames like stats_encoded-slerp_C05.csv."""
+    stem = Path(csv_name).stem
+    m = re.match(r"^stats_([^_]+)_(.+)$", stem)
+    if m:
+        return m.group(1), m.group(2)
+    return "default", stem
 
 
 def _verified_series(df: pd.DataFrame, key: str) -> pd.Series:
@@ -67,6 +116,21 @@ def _emit_markdown(text: str, out=None, inline: bool = False) -> None:
         from IPython.display import Markdown, display
 
         display(Markdown(text))
+
+
+def _resolve_dist_cols(
+    df: pd.DataFrame, keys: list[str], mapping: dict[str, str]
+) -> dict[str, str] | None:
+    resolved: dict[str, str] = {}
+    for k in keys:
+        col = mapping[k]
+        if col in df.columns:
+            resolved[k] = col
+        elif f"{k}_distance" in df.columns:
+            resolved[k] = f"{k}_distance"
+        else:
+            return None
+    return resolved
 
 
 def compute_morph_tables(
@@ -96,238 +160,493 @@ def compute_morph_tables(
     return tables, global_verify
 
 
+def _shared_bin_edges(
+    arrays: list[np.ndarray], threshold: float, n_bins: int = 24
+) -> np.ndarray:
+    non_empty = [a for a in arrays if len(a) > 0]
+    if not non_empty:
+        return np.linspace(0.0, 1.0, n_bins + 1)
+    all_vals = np.concatenate(non_empty)
+    vmin = min(float(all_vals.min()), threshold - 0.05)
+    vmax = max(float(all_vals.max()), threshold + 0.05)
+    pad = (vmax - vmin) * 0.04
+    return np.linspace(max(0.0, vmin - pad), vmax + pad, n_bins + 1)
+
+
+def _draw_single_panel_hist(
+    ax: Axes,
+    vals: np.ndarray,
+    label_prefix: str,
+    color: str,
+    bins: np.ndarray,
+    threshold: float,
+    show_threshold_label: bool = False,
+) -> None:
+    """Draw a single separated-bar histogram (normalized in %) with threshold line."""
+    if len(vals) > 0:
+        weights = np.full(len(vals), 100.0 / len(vals))
+        mean_val = float(np.mean(vals))
+        pass_pct = float(np.mean(vals <= threshold) * 100.0)
+        label = f"{label_prefix} (μ={mean_val:.3f}, {pass_pct:.1f}%)"
+        ax.hist(
+            vals,
+            bins=bins,
+            weights=weights,
+            histtype="bar",
+            rwidth=0.85,
+            color=color,
+            alpha=0.85,
+            edgecolor="white",
+            linewidth=0.7,
+            label=label,
+            zorder=3,
+        )
+
+    ax.axvline(
+        threshold,
+        color="#111111",
+        linestyle="--",
+        linewidth=1.4,
+        label=f"Threshold ({threshold:.4f})" if show_threshold_label else None,
+        zorder=5,
+    )
+    ax.grid(True, linestyle=":", alpha=0.55)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="upper left", frameon=False, fontsize=8.5)
+
+
 def plot_cosine_distances(
     df: pd.DataFrame,
     title_prefix: str = "",
-    show_points: bool = True,
-) -> None:
-    """Plot all samples (jittered) + mean trends for DA_vs_A and DC_vs_C against THRESHOLD."""
-    if "pose" not in df.columns or not all(
-        c in df.columns for c in TARGET_DIST_COLS.values()
-    ):
-        return
+    bins: int = 24,
+    save_path: Path | None = None,
+    inline: bool = False,
+) -> Path | None:
+    """Plot separate histogram panels per pose (rows) and comparison (columns)."""
+    dist_cols = _resolve_dist_cols(df, TARGET_KEYS, TARGET_DIST_COLS)
+    if "pose" not in df.columns or dist_cols is None:
+        return None
 
     poses = sorted(df["pose"].dropna().unique())
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.8, 4.2), sharey=True)
-    rng = np.random.default_rng(0)
+    if not poses:
+        return None
 
-    # --- Pannello A: tutte le immagini + 3 linee medie (una per posa) ---
-    palette = ["#1f77b4", "#d62728", "#2ca02c"]
-    markers = ["o", "s", "^"]
-    offsets = np.linspace(-0.14, 0.14, len(poses)) if len(poses) > 1 else [0.0]
-    x_comp = np.arange(len(TARGET_KEYS))
+    n_rows = len(poses)
+    fig, axes = plt.subplots(
+        n_rows,
+        len(TARGET_KEYS),
+        figsize=(11.4, max(2.4 * n_rows, 3.6)),
+        sharex=True,
+        sharey=True,
+        squeeze=False,
+    )
 
-    for idx, pose in enumerate(poses):
-        sub = df[df["pose"] == pose]
-        color = palette[idx % len(palette)]
-        marker = markers[idx % len(markers)]
-        off = offsets[idx]
-
-        means = []
-        for k_i, k in enumerate(TARGET_KEYS):
-            vals = sub[TARGET_DIST_COLS[k]].dropna().values
-            means.append(float(np.mean(vals)))
-            if show_points and len(vals) > 0:
-                jitter = rng.uniform(-0.032, 0.032, size=len(vals))
-                ax1.scatter(
-                    np.full(len(vals), x_comp[k_i] + off) + jitter,
-                    vals,
-                    color=color,
-                    alpha=0.14,
-                    s=10,
-                    edgecolors="none",
-                    zorder=1,
-                )
-
-        ax1.plot(
-            x_comp + off,
-            means,
-            marker=marker,
-            linewidth=2.2,
-            markersize=7,
-            color=color,
-            label=f"Removed Pose {pose}",
-            zorder=4,
-        )
-        ax1.annotate(
-            f"{means[0]:.3f}",
-            (x_comp[0] - 0.22, means[0]),
-            ha="right",
-            va="center",
-            fontsize=8,
-            color=color,
-            fontweight="bold",
-        )
-        ax1.annotate(
-            f"{means[1]:.3f}",
-            (x_comp[1] + 0.22, means[1]),
-            ha="left",
-            va="center",
-            fontsize=8,
-            color=color,
-            fontweight="bold",
-        )
-
-    ax1.axhline(
+    bin_edges = _shared_bin_edges(
+        [df[dist_cols[k]].dropna().values for k in TARGET_KEYS],
         THRESHOLD,
-        color="#222222",
-        linestyle="--",
-        linewidth=1.3,
-        label=f"Threshold ({THRESHOLD:.4f})",
-        zorder=5,
-    )
-    ax1.set_xticks(x_comp)
-    ax1.set_xticklabels(TARGET_KEYS)
-    ax1.set_xlim(-0.55, 1.55)
-    ax1.set_xlabel("Comparison")
-    ax1.set_ylabel("Cosine Distance (lower is better)")
-    ax1.set_title(
-        "A) Distribution & Mean by Pose", fontsize=10, fontweight="bold", pad=26
-    )
-    ax1.grid(True, linestyle=":", alpha=0.55)
-    ax1.spines["top"].set_visible(False)
-    ax1.spines["right"].set_visible(False)
-    ax1.legend(
-        loc="lower center",
-        bbox_to_anchor=(0.5, 1.01),
-        ncol=min(len(poses) + 1, 4),
-        frameon=False,
-        fontsize=8,
+        n_bins=bins,
     )
 
-    # --- Pannello B: tutte le immagini + trend sulle pose (DA_vs_A vs DC_vs_C) ---
-    x_pose = np.arange(len(poses))
-    styles = [
-        ("DA_vs_A", "#1f77b4", "o", "-", -0.07),
-        ("DC_vs_C", "#ff7f0e", "s", "--", 0.07),
-    ]
-    for k, color, marker, ls, off in styles:
-        means = []
-        for p_i, p in enumerate(poses):
-            vals = df.loc[df["pose"] == p, TARGET_DIST_COLS[k]].dropna().values
-            means.append(float(np.mean(vals)))
-            if show_points and len(vals) > 0:
-                jitter = rng.uniform(-0.03, 0.03, size=len(vals))
-                ax2.scatter(
-                    np.full(len(vals), x_pose[p_i] + off) + jitter,
-                    vals,
-                    color=color,
-                    alpha=0.14,
-                    s=10,
-                    edgecolors="none",
-                    zorder=1,
+    for r_i, pose in enumerate(poses):
+        color = PANEL_PALETTE[r_i % len(PANEL_PALETTE)]
+        for c_i, k in enumerate(TARGET_KEYS):
+            ax = axes[r_i, c_i]
+            vals = df.loc[df["pose"] == pose, dist_cols[k]].dropna().values
+            _draw_single_panel_hist(
+                ax,
+                vals,
+                label_prefix=f"Pose {pose}",
+                color=color,
+                bins=bin_edges,
+                threshold=THRESHOLD,
+                show_threshold_label=(r_i == 0),
+            )
+            if r_i == 0:
+                ax.set_title(k, fontsize=11, fontweight="bold", pad=12)
+            if c_i == 0:
+                ax.set_ylabel("Samples (%)", fontsize=9)
+            if r_i == n_rows - 1:
+                ax.set_xlabel(
+                    "Cosine Distance (<= threshold is verified)", fontsize=9.5
                 )
-
-        ax2.plot(
-            x_pose + off,
-            means,
-            marker=marker,
-            linestyle=ls,
-            linewidth=2.2,
-            markersize=7,
-            color=color,
-            label=k,
-            zorder=4,
-        )
-
-    ax2.axhline(
-        THRESHOLD,
-        color="#222222",
-        linestyle="--",
-        linewidth=1.3,
-        label=f"Threshold ({THRESHOLD:.4f})",
-        zorder=5,
-    )
-    ax2.set_xticks(x_pose)
-    ax2.set_xticklabels([f"Pose {p}" for p in poses])
-    ax2.set_xlabel("Removed Pose")
-    ax2.set_title(
-        "B) Distribution & Trend Across Poses", fontsize=10, fontweight="bold", pad=26
-    )
-    ax2.grid(True, linestyle=":", alpha=0.55)
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
-    ax2.legend(
-        loc="lower center",
-        bbox_to_anchor=(0.5, 1.01),
-        ncol=3,
-        frameon=False,
-        fontsize=8,
-    )
 
     if title_prefix:
         fig.suptitle(
-            f"Demorph Verification Distance (All Samples) — {title_prefix}",
-            fontsize=11.5,
+            f"Demorph Verification Distance Distribution — {title_prefix}",
+            fontsize=12,
             fontweight="bold",
-            y=1.03,
+            y=1.02,
         )
     plt.tight_layout()
-    plt.show()
+
+    if save_path is not None:
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
+
+    if inline:
+        plt.show()
+
+    plt.close(fig)
+    return save_path
+
+
+def plot_bonafide_distances(
+    df: pd.DataFrame,
+    title_prefix: str = "",
+    bins: int = 24,
+    save_path: Path | None = None,
+    inline: bool = False,
+) -> Path | None:
+    """Plot separate histogram panels for bonafide checks and per-pose D_vs_T."""
+    dist_cols = _resolve_dist_cols(df, BONAFIDE_KEYS, BONAFIDE_DIST_COLS)
+    if dist_cols is None:
+        return None
+
+    has_pose = (
+        "removed_pose" in df.columns and df["removed_pose"].dropna().nunique() > 0
+    )
+    poses = sorted(df["removed_pose"].dropna().unique()) if has_pose else []
+    n_rows = max(len(BONAFIDE_KEYS), len(poses))
+    n_cols = 2 if has_pose else 1
+
+    fig, axes = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(11.4 if n_cols == 2 else 6.2, max(2.3 * n_rows, 3.6)),
+        sharex=True,
+        sharey=True,
+        squeeze=False,
+    )
+
+    bin_edges = _shared_bin_edges(
+        [df[dist_cols[k]].dropna().values for k in BONAFIDE_KEYS],
+        THRESHOLD,
+        n_bins=bins,
+    )
+
+    palette_checks = ["#1f77b4", "#ff7f0e", "#2ca02c"]
+    for r_i in range(n_rows):
+        ax = axes[r_i, 0]
+        if r_i < len(BONAFIDE_KEYS):
+            k = BONAFIDE_KEYS[r_i]
+            vals = df[dist_cols[k]].dropna().values
+            _draw_single_panel_hist(
+                ax,
+                vals,
+                label_prefix=k,
+                color=palette_checks[r_i % len(palette_checks)],
+                bins=bin_edges,
+                threshold=THRESHOLD,
+                show_threshold_label=(r_i == 0),
+            )
+            if r_i == 0:
+                ax.set_title(
+                    "All Checks Distribution", fontsize=11, fontweight="bold", pad=12
+                )
+            ax.set_ylabel("Samples (%)", fontsize=9)
+            if r_i == len(BONAFIDE_KEYS) - 1:
+                ax.tick_params(labelbottom=True)
+                ax.set_xlabel(
+                    "Cosine Distance (<= threshold is verified)", fontsize=9.5
+                )
+        else:
+            ax.set_visible(False)
+
+    if has_pose:
+        palette_poses = ["#2ca02c", "#d62728", "#9467bd", "#1f77b4"]
+        for r_i in range(n_rows):
+            ax = axes[r_i, 1]
+            if r_i < len(poses):
+                p = poses[r_i]
+                vals = (
+                    df.loc[df["removed_pose"] == p, dist_cols["D_vs_T"]].dropna().values
+                )
+                _draw_single_panel_hist(
+                    ax,
+                    vals,
+                    label_prefix=f"Pose -{p}",
+                    color=palette_poses[r_i % len(palette_poses)],
+                    bins=bin_edges,
+                    threshold=THRESHOLD,
+                    show_threshold_label=(r_i == 0),
+                )
+                if r_i == 0:
+                    ax.set_title(
+                        "Target Preservation (D_vs_T) by Pose",
+                        fontsize=11,
+                        fontweight="bold",
+                        pad=12,
+                    )
+                if r_i == len(poses) - 1:
+                    ax.tick_params(labelbottom=True)
+                    ax.set_xlabel(
+                        "Cosine Distance (<= threshold is verified)", fontsize=9.5
+                    )
+            else:
+                ax.set_visible(False)
+
+    if title_prefix:
+        fig.suptitle(
+            f"Bonafide Verification Distance Distribution — {title_prefix}",
+            fontsize=12,
+            fontweight="bold",
+            y=1.02,
+        )
+    plt.tight_layout()
+
+    if save_path is not None:
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
+
+    if inline:
+        plt.show()
+
+    plt.close(fig)
+    return save_path
+
+
+def plot_cross_generation_comparison(
+    entries: list[dict],
+    title_prefix: str = "",
+    bins: int = 24,
+    save_path: Path | None = None,
+    inline: bool = False,
+) -> Path | None:
+    """Plot separate histogram panels across all (interpolation, source) generation combinations."""
+    valid_entries = []
+    for e in entries:
+        dist_cols = _resolve_dist_cols(e["df"], TARGET_KEYS, TARGET_DIST_COLS)
+        if dist_cols is not None and not e["df"].empty:
+            valid_entries.append({**e, "dist_cols": dist_cols})
+
+    if len(valid_entries) < 2:
+        return None
+
+    valid_entries.sort(key=lambda item: (item["interp"], item["source"]))
+    sources = sorted({e["source"] for e in valid_entries})
+    source_color = {
+        src: PANEL_PALETTE[idx % len(PANEL_PALETTE)] for idx, src in enumerate(sources)
+    }
+
+    n_rows = len(valid_entries)
+    fig, axes = plt.subplots(
+        n_rows,
+        len(TARGET_KEYS),
+        figsize=(11.4, max(2.25 * n_rows, 3.8)),
+        sharex=True,
+        sharey=True,
+        squeeze=False,
+    )
+
+    all_arrays = [
+        e["df"][e["dist_cols"][k]].dropna().values
+        for e in valid_entries
+        for k in TARGET_KEYS
+    ]
+    bin_edges = _shared_bin_edges(all_arrays, THRESHOLD, n_bins=bins)
+
+    for r_i, entry in enumerate(valid_entries):
+        label_prefix = f"{entry['source']} ({entry['interp']})"
+        color = source_color[entry["source"]]
+        for c_i, k in enumerate(TARGET_KEYS):
+            ax = axes[r_i, c_i]
+            vals = entry["df"][entry["dist_cols"][k]].dropna().values
+            _draw_single_panel_hist(
+                ax,
+                vals,
+                label_prefix=label_prefix,
+                color=color,
+                bins=bin_edges,
+                threshold=THRESHOLD,
+                show_threshold_label=(r_i == 0),
+            )
+            if r_i == 0:
+                ax.set_title(k, fontsize=11, fontweight="bold", pad=12)
+            if c_i == 0:
+                ax.set_ylabel("Samples (%)", fontsize=9)
+            if r_i == n_rows - 1:
+                ax.set_xlabel(
+                    "Cosine Distance (<= threshold is verified)", fontsize=9.5
+                )
+
+    if title_prefix:
+        fig.suptitle(
+            f"Cross-Generation Distance Comparison — {title_prefix}",
+            fontsize=12,
+            fontweight="bold",
+            y=1.015,
+        )
+    plt.tight_layout()
+
+    if save_path is not None:
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
+
+    if inline:
+        plt.show()
+
+    plt.close(fig)
+    return save_path
+
+
+def analyze_cross_generation(
+    entries: list[dict],
+    out=None,
+    title_prefix: str = "",
+    show_plot: bool = True,
+    inline: bool = False,
+    plots_dir: Path | None = None,
+) -> None:
+    """Append a cross-generation summary table and separate-panel histogram comparison when >= 2 morph CSVs exist."""
+    non_empty = [e for e in entries if not e["df"].empty]
+    if len(non_empty) < 2:
+        return
+
+    rows = []
+    for e in sorted(non_empty, key=lambda item: (item["interp"], item["source"])):
+        df = e["df"]
+        d = df.assign(Both_are_verified=df[DEMORPH_VERIFY].all(axis=1))
+        d_12_13 = d.loc[d["pose"].isin([12, 13])]
+        dist_cols = _resolve_dist_cols(df, TARGET_KEYS, TARGET_DIST_COLS)
+
+        row: dict[str, object] = {
+            "Interpolation": e["interp"],
+            "Source": e["source"],
+            "M_vs_C": f"{df[MORPH_SANITY_CHECK[0]].mean():.2%}",
+            "M_vs_A": f"{df[MORPH_SANITY_CHECK[1]].mean():.2%}",
+            "DC_vs_A": f"{df[DEMORPH_SANITY_CHECK[0]].mean():.2%}",
+            "DA_vs_C": f"{df[DEMORPH_SANITY_CHECK[1]].mean():.2%}",
+            "DA_vs_A (all)": f"{d[DEMORPH_VERIFY[0]].mean():.2%}",
+            "DC_vs_C (all)": f"{d[DEMORPH_VERIFY[1]].mean():.2%}",
+            "Both (all)": f"{d['Both_are_verified'].mean():.2%}",
+            "Both (12+13)": (
+                f"{d_12_13['Both_are_verified'].mean():.2%}"
+                if len(d_12_13) > 0
+                else "N/A"
+            ),
+        }
+        if dist_cols is not None:
+            row["μ(DA_vs_A)"] = f"{df[dist_cols['DA_vs_A']].mean():.3f}"
+            row["μ(DC_vs_C)"] = f"{df[dist_cols['DC_vs_C']].mean():.3f}"
+        rows.append(row)
+
+    summary_md = pd.DataFrame(rows).to_markdown(index=False)
+    _emit_markdown("\n---\n", out=out, inline=inline)
+    _emit_markdown("# Cross-Generation Comparison\n", out=out, inline=inline)
+    _emit_markdown(
+        f"### Summary across generation types\n\n{summary_md}\n",
+        out=out,
+        inline=inline,
+    )
+
+    if show_plot:
+        save_path = (
+            (plots_dir / "cross_generation_comparison.png")
+            if plots_dir is not None
+            else None
+        )
+        saved = plot_cross_generation_comparison(
+            non_empty,
+            title_prefix=title_prefix,
+            save_path=save_path,
+            inline=inline,
+        )
+        if saved is not None and out is not None:
+            print(f"![cross_generation_comparison](plots/{saved.name})\n", file=out)
 
 
 def analyze_morph(
     df: pd.DataFrame,
-    header: str = "",
     out=None,
     title_prefix: str = "",
-    show_plot: bool = False,
+    show_plot: bool = True,
     inline: bool = False,
+    plots_dir: Path | None = None,
+    plot_filename: str = "plot.png",
 ) -> None:
     res = compute_morph_tables(df)
     if res is None:
-        _emit_markdown(f"{header}\n\nEmpty CSV, skipping.\n", out=out, inline=inline)
+        _emit_markdown("Empty CSV, skipping.\n", out=out, inline=inline)
         return
 
     tables, global_verify = res
-    blocks = [header] if header else []
     for key, tbl in tables.items():
-        blocks.append(f"### {key}\n\n{tbl.to_markdown(floatfmt='.2%')}")
+        _emit_markdown(
+            f"### {key}\n\n{tbl.to_markdown(floatfmt='.2%')}\n",
+            out=out,
+            inline=inline,
+        )
 
-    blocks.append(
-        f"#### Considering all poses, are verified:\n\n{global_verify.to_markdown(floatfmt='.2%')}"
+    _emit_markdown(
+        f"#### Considering all poses, are verified:\n\n{global_verify.to_markdown(floatfmt='.2%')}\n",
+        out=out,
+        inline=inline,
     )
 
-    _emit_markdown("\n\n".join(blocks) + "\n", out=out, inline=inline)
-
     if show_plot:
-        plot_cosine_distances(df, title_prefix=title_prefix)
+        save_path = (plots_dir / plot_filename) if plots_dir is not None else None
+        saved = plot_cosine_distances(
+            df,
+            title_prefix=title_prefix,
+            save_path=save_path,
+            inline=inline,
+        )
+        if saved is not None and out is not None:
+            print(f"![{Path(plot_filename).stem}](plots/{saved.name})\n", file=out)
 
 
 def analyze_bonafide(
     df: pd.DataFrame,
-    header: str = "",
     out=None,
+    title_prefix: str = "",
+    show_plot: bool = True,
     inline: bool = False,
+    plots_dir: Path | None = None,
+    plot_filename: str = "plot.png",
 ) -> None:
     total = len(df.index)
     if total == 0:
-        _emit_markdown(f"{header}\n\nEmpty CSV, skipping.\n", out=out, inline=inline)
+        _emit_markdown("Empty CSV, skipping.\n", out=out, inline=inline)
         return
 
-    lines = [
-        "Cross-pose checks (baseline vs removed pose)\tthreshold set during distance evaluation\n"
-    ]
+    gate_rows = []
     for key in BONAFIDE_GATE_COLS:
         passed = int(_verified_series(df, key).sum())
-        percentile = (100.0 * passed) / total
-        lines.append(f"{key}\n{passed} are verified \nSUCCEEDED {percentile:.2f}%\n")
+        gate_rows.append(
+            {
+                "Check": key,
+                "Verified": f"{passed}/{total}",
+                "%": passed / total,
+            }
+        )
+    gate_df = pd.DataFrame(gate_rows).set_index("Check")
+    _emit_markdown(
+        f"### Cross-pose checks (baseline vs removed pose)\n\n{gate_df.to_markdown(floatfmt='.2%')}\n",
+        out=out,
+        inline=inline,
+    )
 
-    lines.append("Checking extracted faces (target identity preservation)...")
     target_key = BONAFIDE_EFF_COLS[0]
     ok_series = _verified_series(df, target_key)
     passed = int(ok_series.sum())
-    percentile = (100.0 * passed) / total
-    label = " ".join(target_key.split("_")[:3])
-    lines.append(f"{label} efficency = {percentile:.2f}% ({passed}/{total})")
 
+    eff_rows = []
     if "removed_pose" in df.columns:
         for pose, grp in df.assign(_ok=ok_series).groupby("removed_pose", sort=True):
             p_ok = int(grp["_ok"].sum())
-            p_pct = (100.0 * p_ok) / len(grp.index)
-            lines.append(
-                f"  - removed pose -{pose}: {p_pct:.2f}% ({p_ok}/{len(grp.index)})"
+            eff_rows.append(
+                {
+                    "Subset": f"Removed pose -{pose}",
+                    "Verified": f"{p_ok}/{len(grp.index)}",
+                    "%": p_ok / len(grp.index),
+                }
             )
+
+    eff_rows.append(
+        {
+            "Subset": "All poses",
+            "Verified": f"{passed}/{total}",
+            "%": passed / total,
+        }
+    )
 
     if "subject" in df.columns:
         agg = (
@@ -338,65 +657,127 @@ def analyze_bonafide(
         couples = agg[agg["n"] >= 2]
         if len(couples) > 0:
             both_ok = int(couples["all_ok"].sum())
-            global_pct = (100.0 * both_ok) / len(couples)
-            lines.append(
-                f"\nGlobal efficency is {global_pct:.2f}%\t#Subjects where both removed poses preserve target identity ({both_ok}/{len(couples)})\n"
+            eff_rows.append(
+                {
+                    "Subset": "Global (both poses per subject)",
+                    "Verified": f"{both_ok}/{len(couples)}",
+                    "%": both_ok / len(couples),
+                }
             )
-        else:
-            lines.append(f"\nGlobal efficency is {percentile:.2f}%\n")
 
-    body = "\n".join(lines)
-    prefix = f"{header}\n\n" if header else ""
-    _emit_markdown(f"{prefix}{body}", out=out, inline=inline)
+    eff_df = pd.DataFrame(eff_rows).set_index("Subset")
+    _emit_markdown(
+        f"### Target identity preservation (`{target_key}`)\n\n{eff_df.to_markdown(floatfmt='.2%')}\n",
+        out=out,
+        inline=inline,
+    )
+
+    if show_plot:
+        save_path = (plots_dir / plot_filename) if plots_dir is not None else None
+        saved = plot_bonafide_distances(
+            df,
+            title_prefix=title_prefix,
+            save_path=save_path,
+            inline=inline,
+        )
+        if saved is not None and out is not None:
+            print(f"![{Path(plot_filename).stem}](plots/{saved.name})\n", file=out)
 
 
 def run_gate_check(
     csv_path: str | Path,
     output: str | Path | None = None,
-    plot: bool = False,
+    plot: bool = True,
     inline: bool = False,
     write_file: bool = True,
 ) -> Path | None:
-    """Run gate checks on any user-provided CSV file or directory."""
-    csv_files, default_dir = resolve_csv_inputs(csv_path)
+    """Run gate checks and write gate_result.md + plots/ inside a single stats_summary/ folder."""
+    csv_files, exp_dir = resolve_csv_inputs(csv_path)
     if not csv_files:
         raise FileNotFoundError(f"No .csv files found in: {csv_path}")
 
-    fout = resolve_output_file(output, default_dir) if write_file else None
-    if fout is not None:
-        fout.parent.mkdir(parents=True, exist_ok=True)
+    summary_dir: Path | None = None
+    md_path: Path | None = None
+    plots_dir: Path | None = None
 
-    ctx = open(fout, "w", encoding="utf-8") if fout is not None else nullcontext(None)
+    if write_file:
+        summary_dir, md_path, plots_dir = prepare_summary_dir(output, exp_dir)
+        if not plot:
+            plots_dir.rmdir()
+            plots_dir = None
+
+    morph_entries: list[dict] = []
+    last_exp_name = exp_dir.name
+
+    ctx = (
+        open(md_path, "w", encoding="utf-8")
+        if md_path is not None
+        else nullcontext(None)
+    )
     with ctx as out:
         for idx, csv_file in enumerate(csv_files):
             if idx > 0:
                 _emit_markdown("\n---\n", out=out, inline=inline)
 
-            header = f"# Analyzing {csv_file.name}"
+            _emit_markdown(f"# Analyzing {csv_file.name}\n", out=out, inline=inline)
             stats = pd.read_csv(csv_file)
             cols = set(stats.columns)
+            exp_name = (
+                csv_file.parent.parent.name
+                if csv_file.parent.name == "distance_stats"
+                else csv_file.parent.name
+            )
+            last_exp_name = exp_name
 
             if set(MORPH_SANITY_CHECK + DEMORPH_VERIFY).issubset(cols):
                 analyze_morph(
                     stats,
-                    header=header,
                     out=out,
-                    title_prefix=f"{csv_file.parent.parent.name}/{csv_file.name}",
+                    title_prefix=f"{exp_name}/{csv_file.name}",
                     show_plot=plot,
                     inline=inline,
+                    plots_dir=plots_dir,
+                    plot_filename=f"{csv_file.stem}.png",
+                )
+                interp, source = parse_generation_meta(csv_file.name)
+                morph_entries.append(
+                    {
+                        "name": csv_file.name,
+                        "interp": interp,
+                        "source": source,
+                        "df": stats,
+                    }
                 )
             elif set(BONAFIDE_GATE_COLS + BONAFIDE_EFF_COLS).issubset(cols):
-                analyze_bonafide(stats, header=header, out=out, inline=inline)
+                analyze_bonafide(
+                    stats,
+                    out=out,
+                    title_prefix=f"{exp_name}/{csv_file.name}",
+                    show_plot=plot,
+                    inline=inline,
+                    plots_dir=plots_dir,
+                    plot_filename=f"{csv_file.stem}.png",
+                )
             else:
                 _emit_markdown(
-                    f"{header}\n\n[SKIPPED] Unrecognized CSV columns in {csv_file.name}\n",
+                    f"[SKIPPED] Unrecognized CSV columns in {csv_file.name}\n",
                     out=out,
                     inline=inline,
                 )
 
-    if fout is not None:
-        print(f"Gate report written to {fout}")
-    return fout
+        if len(morph_entries) >= 2:
+            analyze_cross_generation(
+                morph_entries,
+                out=out,
+                title_prefix=last_exp_name,
+                show_plot=plot,
+                inline=inline,
+                plots_dir=plots_dir,
+            )
+
+    if summary_dir is not None and md_path is not None:
+        print(f"Summary written to {summary_dir} ({md_path.name})")
+    return summary_dir
 
 
 def main() -> None:
@@ -405,80 +786,23 @@ def main() -> None:
         "--csv",
         type=str,
         required=True,
-        help="CSV file or directory (e.g. Arc2DeMorph/distance_stats or single .csv)",
+        help="CSV file or directory (e.g. pose+norm_ArcFace/InsightFace or sanity_check)",
     )
     parser.add_argument(
         "--output",
         type=str,
         default=None,
-        help="Output directory or .md file path (default: gate_result.md inside parent of --csv)",
+        help="Summary directory name or path (default: stats_summary/ inside experiment folder)",
     )
     parser.add_argument(
         "--plot",
-        action="store_true",
-        help="Show interactive charts in memory without saving image files",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save plots inside plots/ subfolder (default: True; use --no-plot to disable)",
     )
     args = parser.parse_args()
     run_gate_check(csv_path=args.csv, output=args.output, plot=args.plot)
 
 
-if __name__ == "__main__" and "get_ipython" not in globals():
+if __name__ == "__main__":
     main()
-
-# %%
-if __name__ == "__main__" and "get_ipython" in globals():
-    from collections import deque
-    import importlib
-    import os
-    from pathlib import Path
-    import gate_check
-
-    importlib.reload(gate_check)
-
-    def _pick_path(root: str = "outputs") -> Path:
-        base_dir = gate_check._resolve_path(root)
-        skip = {"embeddings_cache", "comparisons", "__pycache__"}
-        csv_dirs: list[Path] = []
-        queue: deque[Path] = deque([base_dir])
-
-        while queue:
-            curr = queue.popleft()
-            has_csv = False
-            subdirs: list[Path] = []
-            try:
-                with os.scandir(curr) as it:
-                    for entry in it:
-                        if entry.name.startswith(".") or entry.is_symlink():
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            if entry.name not in skip:
-                                subdirs.append(Path(entry.path))
-                        elif entry.is_file(
-                            follow_symlinks=False
-                        ) and entry.name.lower().endswith(".csv"):
-                            has_csv = True
-            except OSError:
-                continue
-            if has_csv:
-                csv_dirs.append(curr)
-            queue.extend(sorted(subdirs))
-
-        csv_dirs.sort()
-        if not csv_dirs:
-            raise FileNotFoundError(f"Nessun file .csv trovato in {base_dir}")
-
-        for idx, d in enumerate(csv_dirs):
-            print(f"[{idx}] {d}")
-
-        raw = input("Indice, nome o path (Invio = 0): ").strip()
-        if not raw:
-            return csv_dirs[0]
-        if raw.isdigit():
-            return csv_dirs[int(raw)]
-        direct = gate_check._resolve_path(raw)
-        if direct.exists():
-            return direct
-        return next(d for d in csv_dirs if raw.lower() in str(d).lower())
-
-    selected = _pick_path("outputs")
-    gate_check.run_gate_check(selected, plot=True, inline=True, write_file=False)
