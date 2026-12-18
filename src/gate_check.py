@@ -10,6 +10,7 @@ if "get_ipython" not in globals():
     matplotlib.use("Agg")
 
 from matplotlib.axes import Axes
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -24,12 +25,35 @@ DEMORPH_VERIFY = [column(k, "verified") for k in ["DA_vs_A", "DC_vs_C"]]
 TARGET_KEYS = ["DA_vs_A", "DC_vs_C"]
 TARGET_DIST_COLS = {k: column(k, "distance") for k in TARGET_KEYS}
 
+MORPH_PAIR_SPECS = [
+    ("M_vs_A", "DA_vs_A", "Accomplice: M_vs_A vs DA_vs_A"),
+    ("M_vs_C", "DC_vs_C", "Criminal: M_vs_C vs DC_vs_C"),
+]
+ALL_PAIR_KEYS = ["M_vs_A", "DA_vs_A", "M_vs_C", "DC_vs_C"]
+ALL_PAIR_DIST_COLS = {k: column(k, "distance") for k in ALL_PAIR_KEYS}
+
 BONAFIDE_KEYS = ["T_vs_R", "D_vs_R", "D_vs_T"]
 BONAFIDE_GATE_COLS = [column(k, "verified") for k in ["T_vs_R", "D_vs_R"]]
 BONAFIDE_EFF_COLS = [column(k, "verified") for k in ["D_vs_T"]]
 BONAFIDE_DIST_COLS = {k: column(k, "distance") for k in BONAFIDE_KEYS}
+BONAFIDE_PAIR_SPECS = [
+    ("T_vs_R", "D_vs_T", "Target Preservation: T_vs_R vs D_vs_T"),
+    ("T_vs_R", "D_vs_R", "Source Retention: T_vs_R vs D_vs_R"),
+]
 
 PANEL_PALETTE = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf"]
+
+
+def _lighten_color(color: str, amount: float = 0.48) -> str:
+    """Return a lighter tint of `color` blended toward white (0 = unchanged, 1 = white)."""
+    r, g, b = mcolors.to_rgb(color)
+    return mcolors.to_hex(
+        (
+            r + (1.0 - r) * amount,
+            g + (1.0 - g) * amount,
+            b + (1.0 - b) * amount,
+        )
+    )
 
 
 def _resolve_path(raw_path: str | Path) -> Path:
@@ -161,7 +185,7 @@ def compute_morph_tables(
 
 
 def _shared_bin_edges(
-    arrays: list[np.ndarray], threshold: float, n_bins: int = 24
+    arrays: list[np.ndarray], threshold: float, n_bins: int = 20
 ) -> np.ndarray:
     non_empty = [a for a in arrays if len(a) > 0]
     if not non_empty:
@@ -173,34 +197,38 @@ def _shared_bin_edges(
     return np.linspace(max(0.0, vmin - pad), vmax + pad, n_bins + 1)
 
 
-def _draw_single_panel_hist(
+def _draw_panel_bars(
     ax: Axes,
-    vals: np.ndarray,
-    label_prefix: str,
-    color: str,
+    series_list: list[tuple[str, np.ndarray, str]],
     bins: np.ndarray,
     threshold: float,
     show_threshold_label: bool = False,
-) -> None:
-    """Draw a single separated-bar histogram (normalized in %) with threshold line."""
-    if len(vals) > 0:
-        weights = np.full(len(vals), 100.0 / len(vals))
-        mean_val = float(np.mean(vals))
-        pass_pct = float(np.mean(vals <= threshold) * 100.0)
-        label = f"{label_prefix} (μ={mean_val:.3f}, {pass_pct:.1f}%)"
-        ax.hist(
-            vals,
+) -> float:
+    """Draw one or more side-by-side separated-bar histograms (normalized in %) and return max bin %."""
+    valid = [(lbl, vals, col) for lbl, vals, col in series_list if len(vals) > 0]
+    max_pct = 0.0
+    if valid:
+        data_list = [vals for _, vals, _ in valid]
+        colors = [col for _, _, col in valid]
+        weights = [np.full(len(vals), 100.0 / len(vals)) for vals in data_list]
+        labels = [
+            f"{lbl} (μ={float(np.mean(vals)):.3f}, {float(np.mean(vals <= threshold) * 100.0):.1f}%)"
+            for lbl, vals, _ in valid
+        ]
+        counts, _, _ = ax.hist(
+            data_list,
             bins=bins,
             weights=weights,
             histtype="bar",
             rwidth=0.85,
-            color=color,
-            alpha=0.85,
+            color=colors,
+            alpha=0.92,
             edgecolor="white",
-            linewidth=0.7,
-            label=label,
+            linewidth=0.6,
+            label=labels,
             zorder=3,
         )
+        max_pct = float(np.max(counts)) if np.size(counts) > 0 else 0.0
 
     ax.axvline(
         threshold,
@@ -213,57 +241,73 @@ def _draw_single_panel_hist(
     ax.grid(True, linestyle=":", alpha=0.55)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", frameon=False, fontsize=8.5)
+    ax.legend(loc="upper left", frameon=False, fontsize=8.2)
+    return max_pct
 
 
 def plot_cosine_distances(
     df: pd.DataFrame,
     title_prefix: str = "",
-    bins: int = 24,
+    bins: int = 20,
     save_path: Path | None = None,
     inline: bool = False,
 ) -> Path | None:
-    """Plot separate histogram panels per pose (rows) and comparison (columns)."""
-    dist_cols = _resolve_dist_cols(df, TARGET_KEYS, TARGET_DIST_COLS)
-    if "pose" not in df.columns or dist_cols is None:
+    """Plot per-pose side-by-side histograms comparing M_vs_A vs DA_vs_A and M_vs_C vs DC_vs_C."""
+    paired_cols = _resolve_dist_cols(df, ALL_PAIR_KEYS, ALL_PAIR_DIST_COLS)
+    target_only_cols = _resolve_dist_cols(df, TARGET_KEYS, TARGET_DIST_COLS)
+    if "pose" not in df.columns or (paired_cols is None and target_only_cols is None):
         return None
 
     poses = sorted(df["pose"].dropna().unique())
     if not poses:
         return None
 
+    has_morph_baseline = paired_cols is not None
+    active_cols = paired_cols if paired_cols is not None else target_only_cols
+    assert active_cols is not None
+
     n_rows = len(poses)
     fig, axes = plt.subplots(
         n_rows,
-        len(TARGET_KEYS),
-        figsize=(11.4, max(2.4 * n_rows, 3.6)),
+        len(MORPH_PAIR_SPECS),
+        figsize=(11.8, max(2.5 * n_rows, 3.8)),
         sharex=True,
         sharey=True,
         squeeze=False,
     )
 
     bin_edges = _shared_bin_edges(
-        [df[dist_cols[k]].dropna().values for k in TARGET_KEYS],
+        [df[col].dropna().values for col in active_cols.values()],
         THRESHOLD,
         n_bins=bins,
     )
 
+    global_max_pct = 0.0
     for r_i, pose in enumerate(poses):
-        color = PANEL_PALETTE[r_i % len(PANEL_PALETTE)]
-        for c_i, k in enumerate(TARGET_KEYS):
+        pose_df = df.loc[df["pose"] == pose]
+        pose_color = PANEL_PALETTE[r_i % len(PANEL_PALETTE)]
+        morph_color = _lighten_color(pose_color)
+        for c_i, (m_key, d_key, paired_title) in enumerate(MORPH_PAIR_SPECS):
             ax = axes[r_i, c_i]
-            vals = df.loc[df["pose"] == pose, dist_cols[k]].dropna().values
-            _draw_single_panel_hist(
+            series_list: list[tuple[str, np.ndarray, str]] = []
+            if has_morph_baseline:
+                m_vals = pose_df[active_cols[m_key]].dropna().values
+                series_list.append((f"{m_key} [Pose {pose}]", m_vals, morph_color))
+            d_vals = pose_df[active_cols[d_key]].dropna().values
+            series_list.append((f"{d_key} [Pose {pose}]", d_vals, pose_color))
+
+            panel_max = _draw_panel_bars(
                 ax,
-                vals,
-                label_prefix=f"Pose {pose}",
-                color=color,
+                series_list,
                 bins=bin_edges,
                 threshold=THRESHOLD,
                 show_threshold_label=(r_i == 0),
             )
+            global_max_pct = max(global_max_pct, panel_max)
+
             if r_i == 0:
-                ax.set_title(k, fontsize=11, fontweight="bold", pad=12)
+                title = paired_title if has_morph_baseline else d_key
+                ax.set_title(title, fontsize=11, fontweight="bold", pad=12)
             if c_i == 0:
                 ax.set_ylabel("Samples (%)", fontsize=9)
             if r_i == n_rows - 1:
@@ -271,9 +315,17 @@ def plot_cosine_distances(
                     "Cosine Distance (<= threshold is verified)", fontsize=9.5
                 )
 
+    if global_max_pct > 0:
+        axes[0, 0].set_ylim(0.0, global_max_pct * 1.22)
+
     if title_prefix:
+        main_title = (
+            "Morph vs Demorph Cosine Distance"
+            if has_morph_baseline
+            else "Demorph Verification Distance Distribution"
+        )
         fig.suptitle(
-            f"Demorph Verification Distance Distribution — {title_prefix}",
+            f"{main_title} — {title_prefix}",
             fontsize=12,
             fontweight="bold",
             y=1.02,
@@ -293,11 +345,11 @@ def plot_cosine_distances(
 def plot_bonafide_distances(
     df: pd.DataFrame,
     title_prefix: str = "",
-    bins: int = 24,
+    bins: int = 20,
     save_path: Path | None = None,
     inline: bool = False,
 ) -> Path | None:
-    """Plot separate histogram panels for bonafide checks and per-pose D_vs_T."""
+    """Plot per-pose side-by-side histograms comparing T_vs_R vs D_vs_T and T_vs_R vs D_vs_R."""
     dist_cols = _resolve_dist_cols(df, BONAFIDE_KEYS, BONAFIDE_DIST_COLS)
     if dist_cols is None:
         return None
@@ -305,14 +357,13 @@ def plot_bonafide_distances(
     has_pose = (
         "removed_pose" in df.columns and df["removed_pose"].dropna().nunique() > 0
     )
-    poses = sorted(df["removed_pose"].dropna().unique()) if has_pose else []
-    n_rows = max(len(BONAFIDE_KEYS), len(poses))
-    n_cols = 2 if has_pose else 1
+    poses: list = sorted(df["removed_pose"].dropna().unique()) if has_pose else [None]
+    n_rows = len(poses)
 
     fig, axes = plt.subplots(
         n_rows,
-        n_cols,
-        figsize=(11.4 if n_cols == 2 else 6.2, max(2.3 * n_rows, 3.6)),
+        len(BONAFIDE_PAIR_SPECS),
+        figsize=(11.8, max(2.5 * n_rows, 3.8)),
         sharex=True,
         sharey=True,
         squeeze=False,
@@ -324,70 +375,45 @@ def plot_bonafide_distances(
         n_bins=bins,
     )
 
-    palette_checks = ["#1f77b4", "#ff7f0e", "#2ca02c"]
-    for r_i in range(n_rows):
-        ax = axes[r_i, 0]
-        if r_i < len(BONAFIDE_KEYS):
-            k = BONAFIDE_KEYS[r_i]
-            vals = df[dist_cols[k]].dropna().values
-            _draw_single_panel_hist(
+    global_max_pct = 0.0
+    for r_i, pose in enumerate(poses):
+        sub_df = df.loc[df["removed_pose"] == pose] if pose is not None else df
+        pose_tag = f" [Pose -{pose}]" if pose is not None else ""
+        pose_color = PANEL_PALETTE[r_i % len(PANEL_PALETTE)]
+        base_color = _lighten_color(pose_color)
+
+        for c_i, (base_key, target_key, col_title) in enumerate(BONAFIDE_PAIR_SPECS):
+            ax = axes[r_i, c_i]
+            base_vals = sub_df[dist_cols[base_key]].dropna().values
+            target_vals = sub_df[dist_cols[target_key]].dropna().values
+            series_list = [
+                (f"{base_key}{pose_tag}", base_vals, base_color),
+                (f"{target_key}{pose_tag}", target_vals, pose_color),
+            ]
+            panel_max = _draw_panel_bars(
                 ax,
-                vals,
-                label_prefix=k,
-                color=palette_checks[r_i % len(palette_checks)],
+                series_list,
                 bins=bin_edges,
                 threshold=THRESHOLD,
                 show_threshold_label=(r_i == 0),
             )
+            global_max_pct = max(global_max_pct, panel_max)
+
             if r_i == 0:
-                ax.set_title(
-                    "All Checks Distribution", fontsize=11, fontweight="bold", pad=12
-                )
-            ax.set_ylabel("Samples (%)", fontsize=9)
-            if r_i == len(BONAFIDE_KEYS) - 1:
-                ax.tick_params(labelbottom=True)
+                ax.set_title(col_title, fontsize=11, fontweight="bold", pad=12)
+            if c_i == 0:
+                ax.set_ylabel("Samples (%)", fontsize=9)
+            if r_i == n_rows - 1:
                 ax.set_xlabel(
                     "Cosine Distance (<= threshold is verified)", fontsize=9.5
                 )
-        else:
-            ax.set_visible(False)
 
-    if has_pose:
-        palette_poses = ["#2ca02c", "#d62728", "#9467bd", "#1f77b4"]
-        for r_i in range(n_rows):
-            ax = axes[r_i, 1]
-            if r_i < len(poses):
-                p = poses[r_i]
-                vals = (
-                    df.loc[df["removed_pose"] == p, dist_cols["D_vs_T"]].dropna().values
-                )
-                _draw_single_panel_hist(
-                    ax,
-                    vals,
-                    label_prefix=f"Pose -{p}",
-                    color=palette_poses[r_i % len(palette_poses)],
-                    bins=bin_edges,
-                    threshold=THRESHOLD,
-                    show_threshold_label=(r_i == 0),
-                )
-                if r_i == 0:
-                    ax.set_title(
-                        "Target Preservation (D_vs_T) by Pose",
-                        fontsize=11,
-                        fontweight="bold",
-                        pad=12,
-                    )
-                if r_i == len(poses) - 1:
-                    ax.tick_params(labelbottom=True)
-                    ax.set_xlabel(
-                        "Cosine Distance (<= threshold is verified)", fontsize=9.5
-                    )
-            else:
-                ax.set_visible(False)
+    if global_max_pct > 0:
+        axes[0, 0].set_ylim(0.0, global_max_pct * 1.22)
 
     if title_prefix:
         fig.suptitle(
-            f"Bonafide Verification Distance Distribution — {title_prefix}",
+            f"Bonafide Cosine Distance Comparison — {title_prefix}",
             fontsize=12,
             fontweight="bold",
             y=1.02,
@@ -407,16 +433,24 @@ def plot_bonafide_distances(
 def plot_cross_generation_comparison(
     entries: list[dict],
     title_prefix: str = "",
-    bins: int = 24,
+    bins: int = 20,
     save_path: Path | None = None,
     inline: bool = False,
 ) -> Path | None:
-    """Plot separate histogram panels across all (interpolation, source) generation combinations."""
+    """Plot separate side-by-side histogram panels across all (interpolation, source) combinations."""
     valid_entries = []
     for e in entries:
-        dist_cols = _resolve_dist_cols(e["df"], TARGET_KEYS, TARGET_DIST_COLS)
-        if dist_cols is not None and not e["df"].empty:
-            valid_entries.append({**e, "dist_cols": dist_cols})
+        paired_cols = _resolve_dist_cols(e["df"], ALL_PAIR_KEYS, ALL_PAIR_DIST_COLS)
+        target_only_cols = _resolve_dist_cols(e["df"], TARGET_KEYS, TARGET_DIST_COLS)
+        active_cols = paired_cols if paired_cols is not None else target_only_cols
+        if active_cols is not None and not e["df"].empty:
+            valid_entries.append(
+                {
+                    **e,
+                    "dist_cols": active_cols,
+                    "has_morph": paired_cols is not None,
+                }
+            )
 
     if len(valid_entries) < 2:
         return None
@@ -426,41 +460,55 @@ def plot_cross_generation_comparison(
     source_color = {
         src: PANEL_PALETTE[idx % len(PANEL_PALETTE)] for idx, src in enumerate(sources)
     }
+    all_have_morph = all(e["has_morph"] for e in valid_entries)
 
     n_rows = len(valid_entries)
     fig, axes = plt.subplots(
         n_rows,
-        len(TARGET_KEYS),
-        figsize=(11.4, max(2.25 * n_rows, 3.8)),
+        len(MORPH_PAIR_SPECS),
+        figsize=(11.8, max(2.4 * n_rows, 3.8)),
         sharex=True,
         sharey=True,
         squeeze=False,
     )
 
     all_arrays = [
-        e["df"][e["dist_cols"][k]].dropna().values
+        e["df"][col].dropna().values
         for e in valid_entries
-        for k in TARGET_KEYS
+        for col in e["dist_cols"].values()
     ]
     bin_edges = _shared_bin_edges(all_arrays, THRESHOLD, n_bins=bins)
 
+    global_max_pct = 0.0
     for r_i, entry in enumerate(valid_entries):
-        label_prefix = f"{entry['source']} ({entry['interp']})"
+        tag = f"{entry['source']} ({entry['interp']})"
         color = source_color[entry["source"]]
-        for c_i, k in enumerate(TARGET_KEYS):
+        morph_color = _lighten_color(color)
+        for c_i, (m_key, d_key, paired_title) in enumerate(MORPH_PAIR_SPECS):
             ax = axes[r_i, c_i]
-            vals = entry["df"][entry["dist_cols"][k]].dropna().values
-            _draw_single_panel_hist(
+            series_list: list[tuple[str, np.ndarray, str]] = []
+            if entry["has_morph"]:
+                m_vals = entry["df"][entry["dist_cols"][m_key]].dropna().values
+                series_list.append((f"{m_key} · {tag}", m_vals, morph_color))
+            d_vals = entry["df"][entry["dist_cols"][d_key]].dropna().values
+            series_list.append((f"{d_key} · {tag}", d_vals, color))
+
+            panel_max = _draw_panel_bars(
                 ax,
-                vals,
-                label_prefix=label_prefix,
-                color=color,
+                series_list,
                 bins=bin_edges,
                 threshold=THRESHOLD,
                 show_threshold_label=(r_i == 0),
             )
+            global_max_pct = max(global_max_pct, panel_max)
+
             if r_i == 0:
-                ax.set_title(k, fontsize=11, fontweight="bold", pad=12)
+                ax.set_title(
+                    paired_title if all_have_morph else d_key,
+                    fontsize=11,
+                    fontweight="bold",
+                    pad=12,
+                )
             if c_i == 0:
                 ax.set_ylabel("Samples (%)", fontsize=9)
             if r_i == n_rows - 1:
@@ -468,9 +516,12 @@ def plot_cross_generation_comparison(
                     "Cosine Distance (<= threshold is verified)", fontsize=9.5
                 )
 
+    if global_max_pct > 0:
+        axes[0, 0].set_ylim(0.0, global_max_pct * 1.22)
+
     if title_prefix:
         fig.suptitle(
-            f"Cross-Generation Distance Comparison — {title_prefix}",
+            f"Cross-Generation Morph vs Demorph Comparison — {title_prefix}",
             fontsize=12,
             fontweight="bold",
             y=1.015,
@@ -505,7 +556,9 @@ def analyze_cross_generation(
         df = e["df"]
         d = df.assign(Both_are_verified=df[DEMORPH_VERIFY].all(axis=1))
         d_12_13 = d.loc[d["pose"].isin([12, 13])]
-        dist_cols = _resolve_dist_cols(df, TARGET_KEYS, TARGET_DIST_COLS)
+        dist_cols = _resolve_dist_cols(
+            df, ALL_PAIR_KEYS, ALL_PAIR_DIST_COLS
+        ) or _resolve_dist_cols(df, TARGET_KEYS, TARGET_DIST_COLS)
 
         row: dict[str, object] = {
             "Interpolation": e["interp"],
@@ -524,7 +577,11 @@ def analyze_cross_generation(
             ),
         }
         if dist_cols is not None:
+            if "M_vs_A" in dist_cols:
+                row["μ(M_vs_A)"] = f"{df[dist_cols['M_vs_A']].mean():.3f}"
             row["μ(DA_vs_A)"] = f"{df[dist_cols['DA_vs_A']].mean():.3f}"
+            if "M_vs_C" in dist_cols:
+                row["μ(M_vs_C)"] = f"{df[dist_cols['M_vs_C']].mean():.3f}"
             row["μ(DC_vs_C)"] = f"{df[dist_cols['DC_vs_C']].mean():.3f}"
         rows.append(row)
 

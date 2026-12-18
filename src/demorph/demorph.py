@@ -28,7 +28,6 @@ from gdl_apps.EMOCA.utils.load import load_model
 from insightface.app import FaceAnalysis
 from PIL import Image
 
-import common._paths
 from common.const import DEFAULT_DEMORPH_PATH
 from common.utlis import (
     add_common_args,
