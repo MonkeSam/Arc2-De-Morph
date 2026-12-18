@@ -25,12 +25,16 @@ DEMORPH_VERIFY = [column(k, "verified") for k in ["DA_vs_A", "DC_vs_C"]]
 TARGET_KEYS = ["DA_vs_A", "DC_vs_C"]
 TARGET_DIST_COLS = {k: column(k, "distance") for k in TARGET_KEYS}
 
+# (morph baseline, matching demorph, cross demorph, panel title)
 MORPH_PAIR_SPECS = [
-    ("M_vs_A", "DA_vs_A", "Accomplice: M_vs_A vs DA_vs_A"),
-    ("M_vs_C", "DC_vs_C", "Criminal: M_vs_C vs DC_vs_C"),
+    ("M_vs_A", "DA_vs_A", "DC_vs_A", "Accomplice: M_vs_A vs DA_vs_A vs DC_vs_A"),
+    ("M_vs_C", "DC_vs_C", "DA_vs_C", "Criminal: M_vs_C vs DC_vs_C vs DA_vs_C"),
 ]
 ALL_PAIR_KEYS = ["M_vs_A", "DA_vs_A", "M_vs_C", "DC_vs_C"]
 ALL_PAIR_DIST_COLS = {k: column(k, "distance") for k in ALL_PAIR_KEYS}
+
+CROSS_KEYS = ["DC_vs_A", "DA_vs_C"]
+CROSS_DIST_COLS = {k: column(k, "distance") for k in CROSS_KEYS}
 
 BONAFIDE_KEYS = ["T_vs_R", "D_vs_R", "D_vs_T"]
 BONAFIDE_GATE_COLS = [column(k, "verified") for k in ["T_vs_R", "D_vs_R"]]
@@ -43,6 +47,13 @@ BONAFIDE_PAIR_SPECS = [
 
 PANEL_PALETTE = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf"]
 
+# Fixed colors by comparison role, used in the per-pose morph plots
+ROLE_COLORS = {
+    "morph": "#a6a6a6",  # M_vs_A / M_vs_C (baseline)
+    "demorph": "#1f77b4",  # DA_vs_A / DC_vs_C (matching demorph)
+    "cross": "#d62728",  # DC_vs_A / DA_vs_C (cross demorph)
+}
+
 
 def _lighten_color(color: str, amount: float = 0.48) -> str:
     """Return a lighter tint of `color` blended toward white (0 = unchanged, 1 = white)."""
@@ -54,6 +65,21 @@ def _lighten_color(color: str, amount: float = 0.48) -> str:
             b + (1.0 - b) * amount,
         )
     )
+
+
+def _darken_color(color: str, amount: float = 0.45) -> str:
+    """Return a darker shade of `color` blended toward black (0 = unchanged, 1 = black)."""
+    r, g, b = mcolors.to_rgb(color)
+    return mcolors.to_hex((r * (1.0 - amount), g * (1.0 - amount), b * (1.0 - amount)))
+
+
+def _panel_title(
+    m_key: str, d_key: str, x_key: str, has_morph: bool, has_cross: bool
+) -> str:
+    """Build the column title from the series actually drawn in it."""
+    keys = ([m_key] if has_morph else []) + [d_key] + ([x_key] if has_cross else [])
+    role = "Accomplice" if d_key.endswith("_vs_A") else "Criminal"
+    return f"{role}: {' vs '.join(keys)}"
 
 
 def _resolve_path(raw_path: str | Path) -> Path:
@@ -252,9 +278,11 @@ def plot_cosine_distances(
     save_path: Path | None = None,
     inline: bool = False,
 ) -> Path | None:
-    """Plot per-pose side-by-side histograms comparing M_vs_A vs DA_vs_A and M_vs_C vs DC_vs_C."""
+    """Plot per-pose side-by-side histograms comparing M_vs_A vs DA_vs_A vs DC_vs_A
+    and M_vs_C vs DC_vs_C vs DA_vs_C (cross demorph series drawn only if present)."""
     paired_cols = _resolve_dist_cols(df, ALL_PAIR_KEYS, ALL_PAIR_DIST_COLS)
     target_only_cols = _resolve_dist_cols(df, TARGET_KEYS, TARGET_DIST_COLS)
+    cross_cols = _resolve_dist_cols(df, CROSS_KEYS, CROSS_DIST_COLS)
     if "pose" not in df.columns or (paired_cols is None and target_only_cols is None):
         return None
 
@@ -263,14 +291,16 @@ def plot_cosine_distances(
         return None
 
     has_morph_baseline = paired_cols is not None
-    active_cols = paired_cols if paired_cols is not None else target_only_cols
-    assert active_cols is not None
+    has_cross = cross_cols is not None
+    active_cols = dict(paired_cols if paired_cols is not None else target_only_cols)
+    if cross_cols is not None:
+        active_cols.update(cross_cols)
 
     n_rows = len(poses)
     fig, axes = plt.subplots(
         n_rows,
         len(MORPH_PAIR_SPECS),
-        figsize=(11.8, max(2.5 * n_rows, 3.8)),
+        figsize=(11.8, max((3.0 if has_cross else 2.5) * n_rows, 3.8)),
         sharex=True,
         sharey=True,
         squeeze=False,
@@ -285,16 +315,23 @@ def plot_cosine_distances(
     global_max_pct = 0.0
     for r_i, pose in enumerate(poses):
         pose_df = df.loc[df["pose"] == pose]
-        pose_color = PANEL_PALETTE[r_i % len(PANEL_PALETTE)]
-        morph_color = _lighten_color(pose_color)
-        for c_i, (m_key, d_key, paired_title) in enumerate(MORPH_PAIR_SPECS):
+        for c_i, (m_key, d_key, x_key, _) in enumerate(MORPH_PAIR_SPECS):
             ax = axes[r_i, c_i]
             series_list: list[tuple[str, np.ndarray, str]] = []
             if has_morph_baseline:
                 m_vals = pose_df[active_cols[m_key]].dropna().values
-                series_list.append((f"{m_key} [Pose {pose}]", m_vals, morph_color))
+                series_list.append(
+                    (f"{m_key} [Pose {pose}]", m_vals, ROLE_COLORS["morph"])
+                )
             d_vals = pose_df[active_cols[d_key]].dropna().values
-            series_list.append((f"{d_key} [Pose {pose}]", d_vals, pose_color))
+            series_list.append(
+                (f"{d_key} [Pose {pose}]", d_vals, ROLE_COLORS["demorph"])
+            )
+            if has_cross:
+                x_vals = pose_df[active_cols[x_key]].dropna().values
+                series_list.append(
+                    (f"{x_key} [Pose {pose}]", x_vals, ROLE_COLORS["cross"])
+                )
 
             panel_max = _draw_panel_bars(
                 ax,
@@ -306,7 +343,7 @@ def plot_cosine_distances(
             global_max_pct = max(global_max_pct, panel_max)
 
             if r_i == 0:
-                title = paired_title if has_morph_baseline else d_key
+                title = _panel_title(m_key, d_key, x_key, has_morph_baseline, has_cross)
                 ax.set_title(title, fontsize=11, fontweight="bold", pad=12)
             if c_i == 0:
                 ax.set_ylabel("Samples (%)", fontsize=9)
@@ -316,7 +353,7 @@ def plot_cosine_distances(
                 )
 
     if global_max_pct > 0:
-        axes[0, 0].set_ylim(0.0, global_max_pct * 1.22)
+        axes[0, 0].set_ylim(0.0, global_max_pct * (1.4 if has_cross else 1.22))
 
     if title_prefix:
         main_title = (
@@ -442,13 +479,15 @@ def plot_cross_generation_comparison(
     for e in entries:
         paired_cols = _resolve_dist_cols(e["df"], ALL_PAIR_KEYS, ALL_PAIR_DIST_COLS)
         target_only_cols = _resolve_dist_cols(e["df"], TARGET_KEYS, TARGET_DIST_COLS)
+        cross_cols = _resolve_dist_cols(e["df"], CROSS_KEYS, CROSS_DIST_COLS)
         active_cols = paired_cols if paired_cols is not None else target_only_cols
         if active_cols is not None and not e["df"].empty:
             valid_entries.append(
                 {
                     **e,
-                    "dist_cols": active_cols,
+                    "dist_cols": {**active_cols, **(cross_cols or {})},
                     "has_morph": paired_cols is not None,
+                    "has_cross": cross_cols is not None,
                 }
             )
 
@@ -461,12 +500,13 @@ def plot_cross_generation_comparison(
         src: PANEL_PALETTE[idx % len(PANEL_PALETTE)] for idx, src in enumerate(sources)
     }
     all_have_morph = all(e["has_morph"] for e in valid_entries)
+    all_have_cross = all(e["has_cross"] for e in valid_entries)
 
     n_rows = len(valid_entries)
     fig, axes = plt.subplots(
         n_rows,
         len(MORPH_PAIR_SPECS),
-        figsize=(11.8, max(2.4 * n_rows, 3.8)),
+        figsize=(11.8, max((3.0 if all_have_cross else 2.4) * n_rows, 3.8)),
         sharex=True,
         sharey=True,
         squeeze=False,
@@ -484,7 +524,8 @@ def plot_cross_generation_comparison(
         tag = f"{entry['source']} ({entry['interp']})"
         color = source_color[entry["source"]]
         morph_color = _lighten_color(color)
-        for c_i, (m_key, d_key, paired_title) in enumerate(MORPH_PAIR_SPECS):
+        cross_color = _darken_color(color)
+        for c_i, (m_key, d_key, x_key, _) in enumerate(MORPH_PAIR_SPECS):
             ax = axes[r_i, c_i]
             series_list: list[tuple[str, np.ndarray, str]] = []
             if entry["has_morph"]:
@@ -492,6 +533,9 @@ def plot_cross_generation_comparison(
                 series_list.append((f"{m_key} · {tag}", m_vals, morph_color))
             d_vals = entry["df"][entry["dist_cols"][d_key]].dropna().values
             series_list.append((f"{d_key} · {tag}", d_vals, color))
+            if entry["has_cross"]:
+                x_vals = entry["df"][entry["dist_cols"][x_key]].dropna().values
+                series_list.append((f"{x_key} · {tag}", x_vals, cross_color))
 
             panel_max = _draw_panel_bars(
                 ax,
@@ -504,7 +548,7 @@ def plot_cross_generation_comparison(
 
             if r_i == 0:
                 ax.set_title(
-                    paired_title if all_have_morph else d_key,
+                    _panel_title(m_key, d_key, x_key, all_have_morph, all_have_cross),
                     fontsize=11,
                     fontweight="bold",
                     pad=12,
@@ -517,7 +561,7 @@ def plot_cross_generation_comparison(
                 )
 
     if global_max_pct > 0:
-        axes[0, 0].set_ylim(0.0, global_max_pct * 1.22)
+        axes[0, 0].set_ylim(0.0, global_max_pct * (1.4 if all_have_cross else 1.22))
 
     if title_prefix:
         fig.suptitle(
@@ -583,6 +627,10 @@ def analyze_cross_generation(
             if "M_vs_C" in dist_cols:
                 row["μ(M_vs_C)"] = f"{df[dist_cols['M_vs_C']].mean():.3f}"
             row["μ(DC_vs_C)"] = f"{df[dist_cols['DC_vs_C']].mean():.3f}"
+        cross_cols = _resolve_dist_cols(df, CROSS_KEYS, CROSS_DIST_COLS)
+        if cross_cols is not None:
+            row["μ(DC_vs_A)"] = f"{df[cross_cols['DC_vs_A']].mean():.3f}"
+            row["μ(DA_vs_C)"] = f"{df[cross_cols['DA_vs_C']].mean():.3f}"
         rows.append(row)
 
     summary_md = pd.DataFrame(rows).to_markdown(index=False)
