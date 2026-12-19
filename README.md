@@ -27,8 +27,9 @@ Face analysis requires [DeepFace](https://github.com/serengil/deepface) and a ne
 conda create -n deepface
 conda activate deepface
 pip install insightface onnxruntime-gpu 
-pip install tabulate
 pip install pandas # we use pandas to analyze DeepFace results
+pip install matplotlib
+pip install tabulate
 ```
 
 ## Usage
@@ -59,25 +60,19 @@ Note:
 #### Output
 By default, output is organized as the following example
 ```bash
-Arc2DeMorph/
-├── comparisons
-│   ├── CXX
-│   └── CYY
-├── embeddings_cache
-├── distance_stats
-│   ├── LOG_stats_arcface-slerp_CXX.log
-│   ├── LOG_stats_encoded-slerp_CXX.log
-│   ├── LOG_stats_arcface-slerp_CYY.log
-│   ├── LOG_stats_encoded-slerp_CYY.log
-│   ├── stats_arcface-slerp_CXX.csv
-│   ├── stats_encoded-slerp_CXX.csv
-│   ├── stats_arcface-slerp_CYY.csv
-│   └── stats_encoded-slerp_CYY.csv
-├── invslerp
-│   ├── CXX
-│   └── CYY
-└── gate_result.log
+outputs/
+└── Extracion_example
+    ├── comparisons
+    ├── distance_stats
+    ├── embeddings_cache
+    ├── invslerp
+    └── stats_summary
 ```        
+- `comparisons` contains comparison images for each extraction
+- `distance_stats` directory is the csv verification files location
+- `embedding_cache` is the direcory where all face embeddings are stored
+- `invslerp` contains generated images
+- `stats_summary` contains analysis results
 
 
 
@@ -120,10 +115,25 @@ Due to repeated feature extraction on same images, inside the generation directo
 
 > Execution must take place in the DeepFace environment.
 
-Run a summary using the statistics saved in the `.csv` files.
+Generate `.md` file which stores analysis results with tables and plots
 
 ```bash
 python gate_check.py --csv <distance_stats_path> --output <output_directory>
+```
+
+##### Output
+Generated files are stored in `stast_summary` directory.
+```bash
+stats_summary
+├── gate_result.md
+└── plots
+    ├── cross_generation_comparison.png
+    ├── stats_arcface-slerp_C05.png
+    ├── stats_arcface-slerp_C22.png
+    ├── stats_arcface-slerp_C24.png
+    ├── stats_encoded-slerp_C05.png
+    ├── stats_encoded-slerp_C22.png
+    └── stats_encoded-slerp_C24.png
 ```
 
 ### Comparison tool
