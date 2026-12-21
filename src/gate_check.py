@@ -138,12 +138,23 @@ def prepare_summary_dir(
             )
             md_name = "gate_result.md"
 
-    if summary_dir.exists():
-        shutil.rmtree(summary_dir)
+    summary_abs = summary_dir.resolve()
+    exp_abs = exp_dir.resolve()
+    if summary_abs == exp_abs or summary_abs in exp_abs.parents:
+        raise ValueError(
+            f"Refusing to write the summary into {summary_dir}: it is the experiment "
+            f"folder ({exp_dir}) or one of its parents. Choose a dedicated folder."
+        )
 
+    # Remove only what a previous run of this script wrote, never the whole folder
+    md_path = summary_dir / md_name
     plots_dir = summary_dir / "plots"
+    md_path.unlink(missing_ok=True)
+    if plots_dir.is_dir():
+        shutil.rmtree(plots_dir)
+
     plots_dir.mkdir(parents=True, exist_ok=True)
-    return summary_dir, summary_dir / md_name, plots_dir
+    return summary_dir, md_path, plots_dir
 
 
 def parse_generation_meta(csv_name: str) -> tuple[str, str]:
@@ -157,6 +168,11 @@ def parse_generation_meta(csv_name: str) -> tuple[str, str]:
 
 def _verified_series(df: pd.DataFrame, key: str) -> pd.Series:
     return df[key].fillna(False).astype(bool)
+
+
+def _all_verified(df: pd.DataFrame, keys: list[str]) -> pd.Series:
+    """True only when every key is verified; an empty cell (failed comparison) counts as False."""
+    return pd.concat([_verified_series(df, k) for k in keys], axis=1).all(axis=1)
 
 
 def _emit_markdown(text: str, out=None, inline: bool = False) -> None:
@@ -189,7 +205,7 @@ def compute_morph_tables(
     if df.empty:
         return None
 
-    d = df.assign(Both_are_verified=df[DEMORPH_VERIFY].all(axis=1))
+    d = df.assign(Both_are_verified=_all_verified(df, DEMORPH_VERIFY))
     verify_cols = DEMORPH_VERIFY + ["Both_are_verified"]
 
     demorph_ver = d.groupby("pose")[verify_cols].mean()
@@ -277,6 +293,7 @@ def plot_cosine_distances(
     bins: int = 20,
     save_path: Path | None = None,
     inline: bool = False,
+    threshold: float = THRESHOLD,
 ) -> Path | None:
     """Plot per-pose side-by-side histograms comparing M_vs_A vs DA_vs_A vs DC_vs_A
     and M_vs_C vs DC_vs_C vs DA_vs_C (cross demorph series drawn only if present)."""
@@ -308,7 +325,7 @@ def plot_cosine_distances(
 
     bin_edges = _shared_bin_edges(
         [df[col].dropna().values for col in active_cols.values()],
-        THRESHOLD,
+        threshold,
         n_bins=bins,
     )
 
@@ -337,7 +354,7 @@ def plot_cosine_distances(
                 ax,
                 series_list,
                 bins=bin_edges,
-                threshold=THRESHOLD,
+                threshold=threshold,
                 show_threshold_label=(r_i == 0),
             )
             global_max_pct = max(global_max_pct, panel_max)
@@ -385,6 +402,7 @@ def plot_bonafide_distances(
     bins: int = 20,
     save_path: Path | None = None,
     inline: bool = False,
+    threshold: float = THRESHOLD,
 ) -> Path | None:
     """Plot per-pose side-by-side histograms comparing T_vs_R vs D_vs_T and T_vs_R vs D_vs_R."""
     dist_cols = _resolve_dist_cols(df, BONAFIDE_KEYS, BONAFIDE_DIST_COLS)
@@ -408,7 +426,7 @@ def plot_bonafide_distances(
 
     bin_edges = _shared_bin_edges(
         [df[dist_cols[k]].dropna().values for k in BONAFIDE_KEYS],
-        THRESHOLD,
+        threshold,
         n_bins=bins,
     )
 
@@ -431,7 +449,7 @@ def plot_bonafide_distances(
                 ax,
                 series_list,
                 bins=bin_edges,
-                threshold=THRESHOLD,
+                threshold=threshold,
                 show_threshold_label=(r_i == 0),
             )
             global_max_pct = max(global_max_pct, panel_max)
@@ -473,6 +491,7 @@ def plot_cross_generation_comparison(
     bins: int = 20,
     save_path: Path | None = None,
     inline: bool = False,
+    threshold: float = THRESHOLD,
 ) -> Path | None:
     """Plot separate side-by-side histogram panels across all (interpolation, source) combinations."""
     valid_entries = []
@@ -517,7 +536,7 @@ def plot_cross_generation_comparison(
         for e in valid_entries
         for col in e["dist_cols"].values()
     ]
-    bin_edges = _shared_bin_edges(all_arrays, THRESHOLD, n_bins=bins)
+    bin_edges = _shared_bin_edges(all_arrays, threshold, n_bins=bins)
 
     global_max_pct = 0.0
     for r_i, entry in enumerate(valid_entries):
@@ -541,7 +560,7 @@ def plot_cross_generation_comparison(
                 ax,
                 series_list,
                 bins=bin_edges,
-                threshold=THRESHOLD,
+                threshold=threshold,
                 show_threshold_label=(r_i == 0),
             )
             global_max_pct = max(global_max_pct, panel_max)
@@ -589,6 +608,7 @@ def analyze_cross_generation(
     show_plot: bool = True,
     inline: bool = False,
     plots_dir: Path | None = None,
+    threshold: float = THRESHOLD,
 ) -> None:
     """Append a cross-generation summary table and separate-panel histogram comparison when >= 2 morph CSVs exist."""
     non_empty = [e for e in entries if not e["df"].empty]
@@ -598,7 +618,7 @@ def analyze_cross_generation(
     rows = []
     for e in sorted(non_empty, key=lambda item: (item["interp"], item["source"])):
         df = e["df"]
-        d = df.assign(Both_are_verified=df[DEMORPH_VERIFY].all(axis=1))
+        d = df.assign(Both_are_verified=_all_verified(df, DEMORPH_VERIFY))
         d_12_13 = d.loc[d["pose"].isin([12, 13])]
         dist_cols = _resolve_dist_cols(
             df, ALL_PAIR_KEYS, ALL_PAIR_DIST_COLS
@@ -653,6 +673,7 @@ def analyze_cross_generation(
             title_prefix=title_prefix,
             save_path=save_path,
             inline=inline,
+            threshold=threshold,
         )
         if saved is not None and out is not None:
             print(f"![cross_generation_comparison](plots/{saved.name})\n", file=out)
@@ -666,6 +687,7 @@ def analyze_morph(
     inline: bool = False,
     plots_dir: Path | None = None,
     plot_filename: str = "plot.png",
+    threshold: float = THRESHOLD,
 ) -> None:
     res = compute_morph_tables(df)
     if res is None:
@@ -693,6 +715,7 @@ def analyze_morph(
             title_prefix=title_prefix,
             save_path=save_path,
             inline=inline,
+            threshold=threshold,
         )
         if saved is not None and out is not None:
             print(f"![{Path(plot_filename).stem}](plots/{saved.name})\n", file=out)
@@ -706,6 +729,7 @@ def analyze_bonafide(
     inline: bool = False,
     plots_dir: Path | None = None,
     plot_filename: str = "plot.png",
+    threshold: float = THRESHOLD,
 ) -> None:
     total = len(df.index)
     if total == 0:
@@ -784,6 +808,7 @@ def analyze_bonafide(
             title_prefix=title_prefix,
             save_path=save_path,
             inline=inline,
+            threshold=threshold,
         )
         if saved is not None and out is not None:
             print(f"![{Path(plot_filename).stem}](plots/{saved.name})\n", file=out)
@@ -795,6 +820,7 @@ def run_gate_check(
     plot: bool = True,
     inline: bool = False,
     write_file: bool = True,
+    threshold: float = THRESHOLD,
 ) -> Path | None:
     """Run gate checks and write gate_result.md + plots/ inside a single stats_summary/ folder."""
     csv_files, exp_dir = resolve_csv_inputs(csv_path)
@@ -840,6 +866,7 @@ def run_gate_check(
                     out=out,
                     title_prefix=f"{exp_name}/{csv_file.name}",
                     show_plot=plot,
+                    threshold=threshold,
                     inline=inline,
                     plots_dir=plots_dir,
                     plot_filename=f"{csv_file.stem}.png",
@@ -859,6 +886,7 @@ def run_gate_check(
                     out=out,
                     title_prefix=f"{exp_name}/{csv_file.name}",
                     show_plot=plot,
+                    threshold=threshold,
                     inline=inline,
                     plots_dir=plots_dir,
                     plot_filename=f"{csv_file.stem}.png",
@@ -878,6 +906,7 @@ def run_gate_check(
                 show_plot=plot,
                 inline=inline,
                 plots_dir=plots_dir,
+                threshold=threshold,
             )
 
     if summary_dir is not None and md_path is not None:
@@ -905,8 +934,19 @@ def main() -> None:
         default=True,
         help="Save plots inside plots/ subfolder (default: True; use --no-plot to disable)",
     )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=THRESHOLD,
+        help=f"Threshold drawn in the plots; use the one given to distance.py (default: {THRESHOLD})",
+    )
     args = parser.parse_args()
-    run_gate_check(csv_path=args.csv, output=args.output, plot=args.plot)
+    try:
+        run_gate_check(
+            csv_path=args.csv, output=args.output, plot=args.plot, threshold=args.threshold
+        )
+    except ValueError as e:
+        parser.error(str(e))
 
 
 if __name__ == "__main__":
