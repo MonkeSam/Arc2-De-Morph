@@ -53,7 +53,7 @@ def algorithm_code(n: int) -> str:
 
 
 def morph_pattern(algorithm: str) -> re.Pattern:
-    """M_<criminal>_<accomplice>_C<XX>_<...>.png  (gruppi: stem, criminal, accomplice)."""
+    """M_<criminal>_<accomplice>_C<XX>_<...>.png  (groups: stem, criminal, accomplice)."""
     return re.compile(
         rf"^(?P<stem>M_(?P<criminal>[^_]+)_(?P<accomplice>[^_]+)_{algorithm}_.+)\.png$"
     )

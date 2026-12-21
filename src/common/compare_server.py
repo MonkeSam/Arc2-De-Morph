@@ -3,18 +3,23 @@
 compare_server.py - generate a viewer.html that places comparison sheets of different
 generations, algorithms or interpolation modes side by side (for both morphs and bonafide).
 """
+import sys
+from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parents[1]
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
 import argparse
 import csv
 import json
 import os
 import re
-import sys
-from pathlib import Path
 from urllib.parse import quote
 
-MORPH_LABELS = ("A_vs_C", "M_vs_C", "M_vs_A", "DC_vs_A", "DC_vs_C", "DA_vs_C", "DA_vs_A")
-MORPH_SHOWN = MORPH_LABELS[1:]
-BONAFIDE_LABELS = ("T_vs_R", "D_vs_T", "D_vs_R")
+from common.const import BONAFIDE_LABELS, LABELS as MORPH_LABELS
+
+MORPH_SHOWN = MORPH_LABELS[1:]  # A_vs_C is the same in every generation
 ALL_LABELS = MORPH_LABELS + BONAFIDE_LABELS
 
 ALGO_DIR_RE = re.compile(r"^(C\d{2}|BONAFIDE)$")
@@ -259,30 +264,34 @@ render();
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Viewer HTML per confrontare comparison di generazioni/algoritmi diversi (morph e bonafide)"
+        description="Build viewer.html to compare comparison sheets of different runs, algorithms or interpolation modes (morph and bonafide)"
     )
     ap.add_argument(
         "paths",
         nargs="+",
-        help="Cosa confrontare: <root>, <root>/comparisons, <root>/comparisons/<ALGO> "
-             "oppure <root>/comparisons/<ALGO>/<interp>",
+        help="Sets to compare: <root>, <root>/comparisons, <root>/comparisons/<ALGO> "
+             "or <root>/comparisons/<ALGO>/<interp>",
     )
-    ap.add_argument("--algorithm", help="Solo questo algoritmo: 2 cifre (es. 01) oppure bonafide")
-    ap.add_argument("--interp", help="Solo questo interp_mode (es. encoded-slerp)")
-    ap.add_argument("--loose", action="store_true")
-    ap.add_argument("--out", default="viewer.html", help="File HTML di output (default: viewer.html)")
+    ap.add_argument("--algorithm", help="Only this algorithm: two digits (e.g. 05) or bonafide")
+    ap.add_argument("--interp", help="Only this interp_mode (e.g. encoded-slerp)")
+    ap.add_argument(
+        "--loose",
+        action="store_true",
+        help="Pair sheets by criminal, accomplice and pose only",
+    )
+    ap.add_argument("--out", default="viewer.html", help="Output HTML file (default: viewer.html)")
     args = ap.parse_args()
 
     gens = []
     for r in args.paths:
         found = find_generations(r, args.algorithm, args.interp)
         if not found:
-            print(f"[WARN] nessuna cartella comparisons/<ALGO>/<interp>/ con sheet in {r}", file=sys.stderr)
+            print(f"[WARN] no comparisons/<ALGO>/<interp>/ folder with sheets in {r}", file=sys.stderr)
         gens += found
     if len(gens) < 2:
-        print("[WARN] meno di due set di sheet: non c'e' nulla da confrontare", file=sys.stderr)
+        print("[WARN] fewer than two sets of sheets: nothing to compare", file=sys.stderr)
     if not gens:
-        sys.exit("Nessun set di sheet trovato.")
+        sys.exit("No set of sheets found.")
 
     out = Path(os.path.abspath(args.out))
     labels = [f"{g['root'].name} / {g['algo']} / {g['interp']}" for g in gens]
@@ -308,13 +317,13 @@ def main():
 
     if dupes:
         print(
-            f"[WARN] {dupes} sheet con la stessa chiave nello stesso set: ne resta una sola.",
+            f"[WARN] {dupes} sheets with the same key in the same set: only one is kept.",
             file=sys.stderr,
         )
     if outside:
         print(
-            "[WARN] alcune immagini sono fuori dalla cartella di viewer.html: "
-            "http.server non le serve. Salva viewer.html in una cartella genitore comune.",
+            "[WARN] some images are outside the folder of viewer.html and http.server "
+            "will not serve them. Save viewer.html in a common parent folder (--out).",
             file=sys.stderr,
         )
 
@@ -327,7 +336,7 @@ def main():
     out.write_text(PAGE.replace("__DATA__", payload), encoding="utf-8")
 
     both = sum(all(i for i in e["img"]) for e in data["entries"])
-    print(f"{out}: {len(data['entries'])} sheet, {both} presenti in tutti i {len(gens)} set")
+    print(f"{out}: {len(data['entries'])} sheets, {both} present in all {len(gens)} sets")
 
 
 if __name__ == "__main__":
