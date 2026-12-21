@@ -1,48 +1,38 @@
-import common._paths
+"""
+Full pipeline: demorph -> distance -> gate check, each step in its own conda
+environment. With --sanity_check it also runs the bona fide self-demorphing check.
+"""
+from common._paths import ROOT, SRC_DIR
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
-from common._paths import resolve_output_dir
-from common.const import DEFAULT_OUTPUT_ROOT, DEMORPH_SUBDIR, STATS_SUBDIR
+from common.const import BONAFIDE_ALGO, DEFAULT_OUTPUT_ROOT, DEMORPH_SUBDIR, STATS_SUBDIR
 from common.utils import add_common_args, algorithm_code
 
-HERE = Path(__file__).resolve().parent
-CONDA = (
-    os.environ.get("CONDA_EXE") or shutil.which("conda") or sys.exit("conda not found")
-)
+ARC2FACE_ENV = "arc2face"
+ANALYSIS_ENV = "deepface"
+RUN_LOG_NAME = "run_log.jsonl"
+
+DEMORPH_SCRIPT = SRC_DIR / "demorph" / "demorph.py"
+BONAFIDE_SCRIPT = SRC_DIR / "demorph" / "bonafide_demorphing.py"
+DISTANCE_SCRIPT = SRC_DIR / "distance" / "distance.py"
+SELF_DISTANCE_SCRIPT = SRC_DIR / "distance" / "self_distance.py"
+GATE_SCRIPT = SRC_DIR / "gate_check.py"
 
 
-def _resolve_output_root(raw_path: str | Path) -> Path:
-    """Resolve existing or absolute paths directly, otherwise inside outputs/."""
-    p = Path(raw_path)
-    if p.is_absolute():
-        return p
-    if (HERE / p).exists():
-        return (HERE / p).resolve()
-    return Path(resolve_output_dir(str(p)))
-
-
-def _script_path(script_name: str, subdir: str) -> str:
-    """Support scripts placed either in src/ or in src/<subdir>/."""
-    if (HERE / script_name).is_file():
-        return script_name
-    nested = Path(subdir) / script_name
-    if (HERE / nested).is_file():
-        return str(nested)
-    return script_name
-
-
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Demorphing and analysis pipeline")
     parser = add_common_args(
         parser,
         output_dir=DEFAULT_OUTPUT_ROOT,
         output_required=False,
-        output_help="Root directory for all outputs (demorphed images, distance statistics, and stats_summary)",
+        output_help="Run folder for every output; relative names go inside src/outputs/ (default: Arc2DeMorph)",
     )
     parser.add_argument(
         "--num_steps", type=int, default=25, help="Number of diffusion steps"
@@ -68,14 +58,14 @@ def parse_args() -> argparse.Namespace:
         "--interp_mode",
         choices=["arcface-slerp", "encoded-slerp"],
         default="encoded-slerp",
-        help="Interpolation mode for the morphing",
+        help="Interpolation mode used by Arc2Morph",
     )
     parser.add_argument(
         "--pose",
         type=int,
         choices=[-1, 1, 2, 3],
         default=-1,
-        help="Pose Id (-1 => all poses, 1 => -11, 2 => -12, 3 => -13)",
+        help="Pose of the removed reference image (-1 => all poses, 1 => -11, 2 => -12, 3 => -13)",
     )
     parser.add_argument(
         "--plot",
@@ -83,131 +73,145 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="Generate plots inside stats_summary/plots/ (default: True; use --no-plot to disable)",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--sanity_check",
+        action="store_true",
+        help="Also run the bona fide self-demorphing sanity check on the --original images",
+    )
+    parser.add_argument(
+        "--arc2face_env", default=ARC2FACE_ENV, help=f"Demorphing conda env (default: {ARC2FACE_ENV})"
+    )
+    parser.add_argument(
+        "--analysis_env", default=ANALYSIS_ENV, help=f"Analysis conda env (default: {ANALYSIS_ENV})"
+    )
+    parser.add_argument(
+        "--dry_run", action="store_true", help="Print the commands without running them"
+    )
+    args = parser.parse_args(argv)
+    # Children run from the repo root: make input folders independent of the cwd
+    args.morphs = os.path.abspath(args.morphs)
+    args.original = os.path.abspath(args.original)
+    return args
 
 
-def run_step(env: str, cmd: list[str], log_path: Path | None = None) -> None:
-    cmd = [str(c) for c in cmd]
-    command = [CONDA, "run", "-n", env, "--no-capture-output", *cmd]
+def build_steps(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
+    """(conda env, command) for every step, in execution order."""
+    poses = [1, 2, 3] if args.pose == -1 else [args.pose]
+    alg_code = algorithm_code(args.algorithm)
+
+    output_root = Path(args.output)
+    demorph_dir = output_root / DEMORPH_SUBDIR
+    stats_dir = output_root / STATS_SUBDIR
+    bonafide_dir = demorph_dir / BONAFIDE_ALGO
+
+    generation_flags = [
+        "--interp_mode", args.interp_mode,
+        "--num_steps", args.num_steps,
+        "--guidance_scale", args.guidance_scale,
+        "--seed", args.seed,
+        *(["--use_lcm"] if args.use_lcm else []),
+        *(["--randomize_seed"] if args.randomize_seed else []),
+    ]
+
+    steps: list[tuple[str, list]] = []
+    for pose in poses:
+        steps.append((args.arc2face_env, [
+            "python", DEMORPH_SCRIPT,
+            "--algorithm", args.algorithm,
+            "--morphs", args.morphs,
+            "--original", args.original,
+            "--output", demorph_dir,
+            "--pose", pose,
+            *generation_flags,
+        ]))
+    if args.sanity_check:
+        steps.append((args.arc2face_env, [
+            "python", BONAFIDE_SCRIPT,
+            "--original", args.original,
+            "--output", bonafide_dir,
+            *generation_flags,
+        ]))
+
+    steps.append((args.analysis_env, [
+        "python", DISTANCE_SCRIPT,
+        "--morphs", args.morphs,
+        "--original", args.original,
+        "--extracted", demorph_dir / alg_code / args.interp_mode,
+        "--algorithm", args.algorithm,
+        "--output", stats_dir,
+        "--threshold", args.threshold,
+    ]))
+    if args.sanity_check:
+        steps.append((args.analysis_env, [
+            "python", SELF_DISTANCE_SCRIPT,
+            "--original", args.original,
+            "--extracted", bonafide_dir / args.interp_mode,
+            "--output", stats_dir,
+            "--threshold", args.threshold,
+        ]))
+    steps.append((args.analysis_env, [
+        "python", GATE_SCRIPT,
+        "--csv", stats_dir,
+        "--threshold", args.threshold,
+        "--plot" if args.plot else "--no-plot",
+    ]))
+    return [(env, [str(c) for c in cmd]) for env, cmd in steps]
+
+
+def _git_commit() -> str | None:
     try:
-        if log_path is None:
-            subprocess.run(command, check=True, cwd=HERE)
-        else:
-            with (
-                open(log_path, "w", encoding="utf-8") as log,
-                subprocess.Popen(
-                    command,
-                    cwd=HERE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                ) as proc,
-            ):
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    print(line, end="")
-                    log.write(line)
-            if proc.returncode:
-                raise subprocess.CalledProcessError(proc.returncode, command)
-    except subprocess.CalledProcessError as e:
-        print(
-            f"{cmd[1]} failed (exit code {e.returncode}): {' '.join(cmd)}",
-            file=sys.stderr,
+        out = subprocess.run(
+            ["git", "-C", str(ROOT), "describe", "--always", "--dirty"],
+            capture_output=True, text=True, check=True,
         )
+        return out.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def log_run(args: argparse.Namespace, argv: list[str]) -> None:
+    """Append this run's parameters to <output>/run_log.jsonl, to compare runs later."""
+    output_root = Path(args.output)
+    output_root.mkdir(parents=True, exist_ok=True)
+    record = {
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "commit": _git_commit(),
+        "argv": argv,
+        "args": vars(args),
+    }
+    with open(output_root / RUN_LOG_NAME, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def run_step(conda: str, env: str, cmd: list[str]) -> None:
+    command = [conda, "run", "-n", env, "--no-capture-output", *cmd]
+    try:
+        subprocess.run(command, check=True, cwd=ROOT)
+    except subprocess.CalledProcessError as e:
+        print(f"{Path(cmd[1]).name} failed (exit code {e.returncode}): {' '.join(cmd)}", file=sys.stderr)
         sys.exit(e.returncode)
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv=None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    args = parse_args(argv)
+    steps = build_steps(args)
 
-    all_poses = (1, 2, 3)
-    poses = list(all_poses) if args.pose == -1 else [args.pose]
-    algorithm = args.algorithm
-    alg_code = algorithm_code(algorithm)
+    if args.dry_run:
+        for env, cmd in steps:
+            print(f"[{env}] {' '.join(cmd)}")
+        return
 
-    output_root = _resolve_output_root(args.output)
-    output_demorph = output_root / DEMORPH_SUBDIR
-    stats_path = output_root / STATS_SUBDIR
-    extracted_dir = output_demorph / alg_code / args.interp_mode
+    conda = os.environ.get("CONDA_EXE") or shutil.which("conda")
+    if not conda:
+        sys.exit("conda not found: activate conda or set CONDA_EXE")
 
-    for d in (output_demorph, stats_path):
-        d.mkdir(parents=True, exist_ok=True)
+    log_run(args, argv)
+    for env, cmd in steps:
+        print(f"Running [{env}]: {' '.join(cmd)}")
+        run_step(conda, env, cmd)
 
-    demorph_script = _script_path("demorph.py", "demorph")
-    distance_script = _script_path("distance.py", "distance")
-    gate_script = _script_path("gate_check.py", "")
-
-    def demorph_cmd(pose: int) -> list[str]:
-        return [
-            "python",
-            demorph_script,
-            "--algorithm",
-            algorithm,
-            "--morphs",
-            str(args.morphs),
-            "--original",
-            str(args.original),
-            "--output",
-            str(output_demorph),
-            "--num_steps",
-            str(args.num_steps),
-            "--guidance_scale",
-            str(args.guidance_scale),
-            "--seed",
-            str(args.seed),
-            "--interp_mode",
-            args.interp_mode,
-            "--pose",
-            str(pose),
-            *(["--use_lcm"] if args.use_lcm else []),
-            *(["--randomize_seed"] if args.randomize_seed else []),
-        ]
-
-    steps: list[tuple[str, list[str], Path | None]] = []
-    for pose in poses:
-        steps.append(("arc2face", demorph_cmd(pose), None))
-
-    steps.extend(
-        [
-            (
-                "deepface",
-                [
-                    "python",
-                    distance_script,
-                    "--morphs",
-                    str(args.morphs),
-                    "--original",
-                    str(args.original),
-                    "--extracted",
-                    str(extracted_dir),
-                    "--algorithm",
-                    algorithm,
-                    "--output",
-                    str(stats_path),
-                    "--threshold",
-                    str(args.threshold),
-                ],
-                None,
-            ),
-            (
-                "deepface",
-                [
-                    "python",
-                    gate_script,
-                    "--csv",
-                    str(stats_path),
-                    "--plot" if args.plot else "--no-plot",
-                ],
-                None,
-            ),
-        ]
-    )
-
-    for env, cmd, log_path in steps:
-        print(f"Running: {' '.join(map(str, cmd))}")
-        run_step(env, cmd, log_path)
-
-    print(f"Pipeline completed. Summary available in: {output_root / 'stats_summary'}")
+    print(f"Pipeline completed. Summary available in: {Path(args.output) / 'stats_summary'}")
 
 
 if __name__ == "__main__":
