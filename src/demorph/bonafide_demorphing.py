@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 from common.utlis import inv_name, original_name, subject_id
-from demorph import generate_image, randomize_seed_fn
+from demorph.demorph import generate_image, randomize_seed_fn
 
 
 def main():
