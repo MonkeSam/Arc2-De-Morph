@@ -20,26 +20,62 @@ def fake_embeddings(path):
 def test_store_caches_fixed_images_on_disk(tmp_path):
     fixed = tmp_path / "orig"
     fixed.mkdir()
+    (tmp_path / "orig_out").mkdir()
     calls = []
 
     def compute(p):
         calls.append(p)
         return fake_embeddings(p)
 
-    store = emb.EmbeddingStore(tmp_path / "cache", [fixed], compute)
-    a = str(fixed / "1-11.jpg")
-    other = str(tmp_path / "orig_out" / "x.png")  # same prefix, not fixed
+    a = fixed / "1-11.jpg"
+    other = tmp_path / "orig_out" / "x.png"  # same prefix, not fixed
+    a.write_bytes(b"a"), other.write_bytes(b"x")
+    a, other = str(a), str(other)
+
+    store = emb.EmbeddingStore(tmp_path / "cache", compute=compute, fixed_dirs=[fixed])
     store.get(a), store.get(a), store.get(other)
     assert calls == [a, other]
-    assert len(list((tmp_path / "cache").glob("*.npy"))) == 1
+    files = list((tmp_path / "cache" / emb.NAMESPACE).glob("*.npy"))
+    assert len(files) == 1
 
-    fresh = emb.EmbeddingStore(tmp_path / "cache", [fixed], compute)
+    fresh = emb.EmbeddingStore(tmp_path / "cache", compute=compute, fixed_dirs=[fixed])
     np.testing.assert_array_equal(fresh.get(a), store.get(a))
     assert calls == [a, other]  # read back from disk
 
 
+def test_cache_is_per_method_and_per_image_version(tmp_path):
+    img = tmp_path / "1-11.jpg"
+    img.write_bytes(b"v1")
+    calls = []
+
+    def compute(p):
+        calls.append(p)
+        return fake_embeddings(p)
+
+    emb.EmbeddingStore(tmp_path, "method-a", compute).get(str(img))
+    emb.EmbeddingStore(tmp_path, "method-a", compute).get(str(img))
+    assert len(calls) == 1
+    # Another analysis method never reads method-a's files
+    emb.EmbeddingStore(tmp_path, "method-b", compute).get(str(img))
+    assert len(calls) == 2
+    # A changed image is computed again
+    img.write_bytes(b"version 2")
+    emb.EmbeddingStore(tmp_path, "method-a", compute).get(str(img))
+    assert len(calls) == 3
+    assert {p.name for p in tmp_path.iterdir() if p.is_dir()} == {"method-a", "method-b"}
+
+
+def test_memory_only_store(tmp_path):
+    img = tmp_path / "x.jpg"
+    img.write_bytes(b"x")
+    store = emb.EmbeddingStore(None, compute=fake_embeddings)
+    store.get(str(img)), store.get(str(img))
+    assert store.misses == 1 and store.hits == 1
+    assert list(tmp_path.iterdir()) == [img]
+
+
 def test_compare_reports_errors(tmp_path):
-    store = emb.EmbeddingStore(tmp_path, compute=fake_embeddings)
+    store = emb.EmbeddingStore(None, compute=fake_embeddings)
     res, errors = emb.compare(store, {"ok": ("a", "a"), "ko": ("a", "noface")}, 0.5)
     assert res["ok"]["distance"] == pytest.approx(0.0, abs=1e-9) and res["ok"]["verified"]
     assert "ko" not in res and len(errors) == 1
@@ -90,7 +126,7 @@ def test_distance_end_to_end(tmp_path, monkeypatch):
     assert len(rows) == 5 and ("M_180-11_126-11_C05_x", "13") not in keys
     assert all(r["DC_vs_C_distance"] != "" for r in rows)
     assert len(list((tmp_path / "run" / "comparisons" / "C05" / "encoded-slerp").glob("*.png"))) == 6
-    assert list((tmp_path / "run" / "embeddings_cache").glob("*.npy"))
+    assert list((tmp_path / "run" / "embeddings_cache" / emb.NAMESPACE).glob("*.npy"))
 
     # Second run: only the failed row is attempted again, nothing is duplicated
     distance.main(argv)

@@ -27,7 +27,8 @@ from gdl_apps.EMOCA.utils.load import load_model
 from insightface.app import FaceAnalysis
 from PIL import Image, ImageOps
 
-from common.const import DEFAULT_DEMORPH_PATH
+from common.const import CACHE_SUBDIR, DEFAULT_DEMORPH_PATH
+from common.embeddings import EmbeddingStore, file_fingerprint
 from common.utils import (
     add_common_args,
     algorithm_code,
@@ -46,7 +47,18 @@ MODELS_DIR = ARC2FACE_DIR / "models"
 EMOCA_MODELS_DIR = ARC2FACE_DIR / "external" / "emoca" / "assets" / "EMOCA" / "models"
 EMOCA_MODEL_NAME = "EMOCA_v2_lr_mse_20"
 
+# Identity embeddings given to Arc2Face (not the analysis ones: see common/embeddings.py)
+ID_MODEL = "antelopev2"
+ID_DET_SIZE = 640
+MORPH_PAD = 128  # the morph is padded before detection
+# Bump when embeddings or pose conditions are computed differently: the cache moves
+# to a new folder and old files are never reused.
+CACHE_VERSION = 1
+POSE_NAMESPACE = f"emoca-{EMOCA_MODEL_NAME}-v{CACHE_VERSION}"
+
 _models = None
+_id_stores: dict = {}
+_pose_memory: dict = {}
 
 
 def load_models() -> SimpleNamespace:
@@ -57,11 +69,11 @@ def load_models() -> SimpleNamespace:
 
     # Face detection and recognition (antelopev2 in <ARC2FACE_DIR>/models)
     app = FaceAnalysis(
-        name="antelopev2",
+        name=ID_MODEL,
         root=str(ARC2FACE_DIR),
         providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
     )
-    app.prepare(ctx_id=0, det_size=(640, 640))
+    app.prepare(ctx_id=0, det_size=(ID_DET_SIZE, ID_DET_SIZE))
 
     encoder = CLIPTextModelWrapper.from_pretrained(
         str(MODELS_DIR), subfolder="encoder", torch_dtype=dtype
@@ -139,9 +151,61 @@ def _largest_face(faces):
     return max(faces, key=lambda f: (f["bbox"][2] - f["bbox"][0]) * (f["bbox"][3] - f["bbox"][1]))
 
 
-def _normed_embedding(face):
-    emb = torch.tensor(face["embedding"], dtype=dtype)[None].to(device)
-    return emb / torch.norm(emb, dim=1, keepdim=True)
+def _detect_id_embedding(path, pad: int) -> np.ndarray:
+    """Raw antelopev2 embedding (1 x 512) of the largest face, as Arc2Face expects it."""
+    # InsightFace expects BGR; the morph is padded to help detection near the borders
+    img = np.array(open_img(path))[:, :, ::-1]
+    if pad:
+        img = np.pad(img, pad_width=((pad, pad), (pad, pad), (0, 0)), mode="constant")
+    faces = load_models().app.get(img)
+    if len(faces) == 0:
+        raise ValueError(f"Face detection failed on {path}")
+    return np.asarray(_largest_face(faces)["embedding"], dtype=np.float32)[None]
+
+
+def id_embedding(path, pad: int = 0, cache_dir=None) -> np.ndarray:
+    """Identity embedding from memory, then <cache_dir>/<method>/, then computed."""
+    namespace = f"{ID_MODEL}-det{ID_DET_SIZE}" + (f"-pad{pad}" if pad else "") + f"-v{CACHE_VERSION}"
+    key = (namespace, str(cache_dir))
+    if key not in _id_stores:
+        _id_stores[key] = EmbeddingStore(
+            cache_dir, namespace, compute=lambda p: _detect_id_embedding(p, pad)
+        )
+    return _id_stores[key].get(str(path))
+
+
+def _to_unit_tensor(emb: np.ndarray):
+    t = torch.tensor(emb[0], dtype=dtype)[None].to(device)
+    return t / torch.norm(t, dim=1, keepdim=True)
+
+
+def pose_condition(morphed_path, cache_dir=None):
+    """
+    EMOCA normal map of the morph (ControlNet condition). It only depends on the morph,
+    so it is computed once and reused for every removed subject and pose.
+    """
+    morphed_path = str(morphed_path)
+    if morphed_path in _pose_memory:
+        return _pose_memory[morphed_path]
+
+    cache_file = None
+    if cache_dir is not None:
+        cache_file = (
+            Path(cache_dir) / POSE_NAMESPACE
+            / f"{Path(morphed_path).stem}_{file_fingerprint(morphed_path)}.png"
+        )
+    if cache_file is not None and cache_file.is_file():
+        cond_img = Image.open(cache_file).convert("RGB")
+    else:
+        _, cond_img = run_emoca(open_img(morphed_path))
+        if cache_file is not None:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_file.with_name(f"{cache_file.stem}.{os.getpid()}.tmp.png")
+            cond_img.save(tmp)
+            os.replace(tmp, cache_file)  # atomic write
+
+    _pose_memory[morphed_path] = cond_img
+    return cond_img
 
 
 def run_emoca(morphed_img):
@@ -196,8 +260,12 @@ def generate_image(
     num_images,
     use_lcm,
     interp_mode,
+    cache_dir=None,
 ):
-    """Generate the face left in `morphed_path` once the subject in `remove_path` is removed."""
+    """
+    Generate the face left in `morphed_path` once the subject in `remove_path` is removed.
+    With `cache_dir`, identity embeddings and the morph's pose condition are cached there.
+    """
     m = load_models()
     pipeline = m.pipeline
 
@@ -210,27 +278,9 @@ def generate_image(
             pipeline.scheduler.config
         )
 
-    # InsightFace expects BGR; the morph is padded to help detection near the borders
-    remove_img = np.array(open_img(remove_path))[:, :, ::-1]
-    morphed_img = np.array(open_img(morphed_path))[:, :, ::-1]
-    pad = 128
-    morphed_img = np.pad(
-        morphed_img,
-        pad_width=((pad, pad), (pad, pad), (0, 0)),
-        mode="constant",
-        constant_values=0,
-    )
-
     print("Getting faces...")
-    remove_faces = m.app.get(remove_img)
-    morphed_faces = m.app.get(morphed_img)
-    if len(remove_faces) == 0:
-        raise ValueError(f"Face detection failed on {remove_path}")
-    if len(morphed_faces) == 0:
-        raise ValueError(f"Face detection failed on {morphed_path}")
-
-    remove_id_emb = _normed_embedding(_largest_face(remove_faces))
-    morphed_id_emb = _normed_embedding(_largest_face(morphed_faces))
+    remove_id_emb = _to_unit_tensor(id_embedding(remove_path, 0, cache_dir))
+    morphed_id_emb = _to_unit_tensor(id_embedding(morphed_path, MORPH_PAD, cache_dir))
 
     print("Projecting face embedding...")
     if interp_mode == "arcface-slerp":
@@ -243,7 +293,7 @@ def generate_image(
         id_emb_interp = inverse_slerp(morphed_id_emb, remove_id_emb, 0.5)
 
     print("Getting pose...")
-    _, cond_img = run_emoca(open_img(morphed_path))
+    cond_img = pose_condition(morphed_path, cache_dir)
 
     generator = torch.Generator(device=device).manual_seed(seed)
 
@@ -301,7 +351,26 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=1,
         help="Pose of the removed reference image: 1 => -11, 2 => -12, 3 => -13",
     )
+    add_cache_args(parser, "<output>/../embeddings_cache")
     return parser.parse_args(argv)
+
+
+def add_cache_args(parser, default_help: str) -> None:
+    parser.add_argument(
+        "--cache_dir",
+        type=str,
+        default=None,
+        help=f"Cache of identity embeddings and pose conditions (default: {default_help})",
+    )
+    parser.add_argument(
+        "--no_cache", action="store_true", help="Do not read or write the disk cache"
+    )
+
+
+def resolve_cache_dir(args, default: Path):
+    if args.no_cache:
+        return None
+    return Path(args.cache_dir) if args.cache_dir else default
 
 
 def collect_jobs(morphs_dir, original_dir, algorithm, pose):
@@ -324,6 +393,7 @@ def main(argv=None) -> None:
     algorithm = algorithm_code(args.algorithm)
     out_dir = extracted_dir(args.output, algorithm, args.interp_mode)
     out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = resolve_cache_dir(args, Path(args.output).parent / CACHE_SUBDIR)
 
     for morphed_path, criminal_path, accomplice_path in collect_jobs(
         args.morphs, args.original, algorithm, args.pose
@@ -343,6 +413,7 @@ def main(argv=None) -> None:
                 1,
                 args.use_lcm,
                 args.interp_mode,
+                cache_dir,
             )
             image.save(out_path)
 

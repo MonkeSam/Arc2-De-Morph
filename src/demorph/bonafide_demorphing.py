@@ -15,7 +15,7 @@ from common._paths import ROOT, resolve_output_dir
 import argparse
 import os
 
-from common.const import DEFAULT_BONAFIDE_ROOT
+from common.const import CACHE_SUBDIR, DEFAULT_BONAFIDE_ROOT
 from common.utils import inv_name, original_name, subject_id
 
 TARGET_POSE = "11"
@@ -49,6 +49,15 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=23)
     parser.add_argument("--use_lcm", action="store_true")
     parser.add_argument("--randomize_seed", action="store_true")
+    parser.add_argument(
+        "--cache_dir",
+        type=str,
+        default=None,
+        help="Cache of identity embeddings and pose conditions (default: <output>/embeddings_cache)",
+    )
+    parser.add_argument(
+        "--no_cache", action="store_true", help="Do not read or write the disk cache"
+    )
     return parser.parse_args(argv)
 
 
@@ -79,10 +88,11 @@ def collect_jobs(original_dir):
 def main(argv=None):
     args = parse_args(argv)
     # Imported here so that --help works without loading the Arc2Face stack
-    from demorph.demorph import generate_image, randomize_seed_fn
+    from demorph.demorph import generate_image, randomize_seed_fn, resolve_cache_dir
 
     out_dir = os.path.join(args.output, args.interp_mode)
     os.makedirs(out_dir, exist_ok=True)
+    cache_dir = resolve_cache_dir(args, Path(args.output) / CACHE_SUBDIR)
 
     for target_path, remove_path in collect_jobs(args.original):
         # e.g. "INV_1-11_REMOVED_1-12.png"
@@ -101,6 +111,7 @@ def main(argv=None):
             num_images=1,
             use_lcm=args.use_lcm,
             interp_mode=args.interp_mode,
+            cache_dir=cache_dir,
         )
         img.save(out_path)
 

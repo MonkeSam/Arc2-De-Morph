@@ -108,7 +108,7 @@ def main(argv=None) -> None:
     interp_mode = extracted_path.name
     stats_dir = Path(args.output) if args.output else extracted_path.parent / STATS_SUBDIR
 
-    store = EmbeddingStore(stats_dir.parent / CACHE_SUBDIR, (args.original,))
+    store = EmbeddingStore(stats_dir.parent / CACHE_SUBDIR, fixed_dirs=(args.original,))
     entries = collect_entries(args.original, extracted_path)
 
     fname = f"stats_{interp_mode}_{BONAFIDE_ALGO}"

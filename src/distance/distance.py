@@ -105,7 +105,7 @@ def main(argv=None) -> None:
     output = Path(args.output)
 
     # Cache next to distance_stats: one cache per run folder
-    store = EmbeddingStore(output.parent / CACHE_SUBDIR, (args.morphs, args.original))
+    store = EmbeddingStore(output.parent / CACHE_SUBDIR, fixed_dirs=(args.morphs, args.original))
     entries = collect_entries(args.morphs, args.original, args.extracted, algorithm)
 
     fname = f"stats_{interp_mode}_{algorithm}"

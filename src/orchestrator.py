@@ -12,7 +12,13 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from common.const import BONAFIDE_ALGO, DEFAULT_OUTPUT_ROOT, DEMORPH_SUBDIR, STATS_SUBDIR
+from common.const import (
+    BONAFIDE_ALGO,
+    CACHE_SUBDIR,
+    DEFAULT_OUTPUT_ROOT,
+    DEMORPH_SUBDIR,
+    STATS_SUBDIR,
+)
 from common.utils import add_common_args, algorithm_code
 
 ARC2FACE_ENV = "arc2face"
@@ -104,7 +110,9 @@ def build_steps(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
     stats_dir = output_root / STATS_SUBDIR
     bonafide_dir = demorph_dir / BONAFIDE_ALGO
 
+    # Demorph caches next to the analysis cache, in per-method subfolders
     generation_flags = [
+        "--cache_dir", output_root / CACHE_SUBDIR,
         "--interp_mode", args.interp_mode,
         "--num_steps", args.num_steps,
         "--guidance_scale", args.guidance_scale,

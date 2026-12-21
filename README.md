@@ -126,7 +126,7 @@ src/outputs/Arc2DeMorph/
 ├── invslerp/<CXX>/<interp_mode>/    # demorphed images: INV_<morph>_REMOVED_<subject>-<pose>.png
 ├── invslerp/BONAFIDE/<interp_mode>/ # sanity check images (with --sanity_check)
 ├── distance_stats/                  # stats_<interp_mode>_<CXX|BONAFIDE>.csv + LOG_*.log
-├── embeddings_cache/                # cached embeddings of morphs and originals
+├── embeddings_cache/                # caches, one subfolder per method (see Caches)
 ├── comparisons/<CXX|BONAFIDE>/<interp_mode>/ # one comparison sheet per comparison
 └── stats_summary/                   # gate_result.md + plots/
 ```
@@ -148,6 +148,7 @@ python src/demorph/demorph.py --morphs <morphed_imgs_dir> --original <original_i
 - `--num_steps` (25), `--guidance_scale` (3.0), `--seed` (23) and `--use_lcm` work as in Arc2Morph. `--randomize_seed` draws a new seed for every image.
 - Default output: `src/outputs/demorph/`. Images are written to `<output>/<CXX>/<interp_mode>/`.
 - Images that already exist are skipped.
+- Identity embeddings and the morph's EMOCA pose condition are cached in `--cache_dir` (default `<output>/../embeddings_cache`, see [Caches](#caches)). `--no_cache` keeps them in memory only.
 
 #### Distance
 
@@ -162,7 +163,7 @@ python src/distance/distance.py --morphs <morphed_imgs_dir> --original <original
 - `--extracted` must point to the `<CXX>/<interp_mode>` folder. The interpolation mode is read from its name.
 - `--threshold` defaults to `0.748748` (cosine distance, `<=` means verified).
 - Default output: `src/outputs/distance_stats/`.
-- Embeddings of morphs and originals are cached in `embeddings_cache/`, next to the output folder.
+- Embeddings of morphs and originals are cached in `embeddings_cache/`, next to the output folder (see [Caches](#caches)).
 - Comparison sheets are written to `comparisons/<CXX>/<interp_mode>/`, next to the output folder.
 - (morph, pose) rows already in the CSV are skipped. If a comparison fails (e.g. no face detected), the row is not written: the error goes to the `LOG_*.log` file and the row is tried again on the next run.
 
@@ -207,7 +208,7 @@ This check verifies that demorphing preserves identity when the input is not a m
 python src/demorph/bonafide_demorphing.py --original <fei_imgs_dir> --output sanity_check --interp_mode <encoded-slerp|arcface-slerp>
 ```
 
-Writes `src/outputs/sanity_check/<interp_mode>/INV_<subj>-11_REMOVED_<subj>-<12|13>.png`. Default `--original` is `<repo>/datasets/FEIFaceDB`.
+Writes `src/outputs/sanity_check/<interp_mode>/INV_<subj>-11_REMOVED_<subj>-<12|13>.png`. Default `--original` is `<repo>/datasets/FEIFaceDB`. Caches go to `src/outputs/sanity_check/embeddings_cache/` (`--cache_dir`, `--no_cache`).
 
 2. Distance (`deepface` environment):
 
@@ -222,6 +223,26 @@ Writes `src/outputs/sanity_check/distance_stats/stats_<interp_mode>_BONAFIDE.csv
 ```bash
 python src/gate_check.py --csv sanity_check
 ```
+
+### Caches
+
+Every run folder has one `embeddings_cache/`, shared by demorphing and analysis. Each method writes to its own subfolder, so a method never reads another method's files:
+
+| Subfolder | Used by | Content |
+|---|---|---|
+| `antelopev2-det640-pad128-v1/` | demorph, bonafide | Arc2Face identity embeddings of the morphs (padded) |
+| `antelopev2-det640-v1/` | demorph, bonafide | Arc2Face identity embeddings of the removed images |
+| `emoca-EMOCA_v2_lr_mse_20-v1/` | demorph, bonafide | EMOCA pose condition of each morph (PNG) |
+| `buffalo_l-scrfd-det320-v1/` | distance, self_distance | analysis embeddings of morphs and originals |
+
+The analysis and the demorphing use different models (`buffalo_l` and `antelopev2`), so their embeddings are never mixed. A cached file is tied to the image path, size and modification time: if an image changes, it is computed again. Demorphed images are not cached on disk.
+
+When the analysis method changes, the cache follows it:
+- changing `MODEL`, `DETECTOR` or `DET_SIZE` in `src/common/embeddings.py` gives a new subfolder automatically;
+- any other change in how embeddings are computed (face selection, preprocessing, ...) needs `METHOD_VERSION` to be increased by one;
+- the same holds for demorphing with `CACHE_VERSION` in `src/demorph/demorph.py` (e.g. new Arc2Face or EMOCA weights).
+
+Old subfolders are never read again and can be deleted. So can the `*.npy` files that older versions wrote directly in `embeddings_cache/`.
 
 ### Comparison tool
 

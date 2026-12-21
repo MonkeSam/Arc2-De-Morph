@@ -14,6 +14,12 @@ from common.const import column
 
 MODEL = "buffalo_l"
 DETECTOR = "scrfd"
+DET_SIZE = 320
+# Bump when the way embeddings are computed changes in a way the names above don't show
+# (e.g. face selection, preprocessing): the cache moves to a new folder.
+METHOD_VERSION = 1
+# Cache subfolder of the analysis embeddings: changing the method never reuses old files
+NAMESPACE = f"{MODEL}-{DETECTOR}-det{DET_SIZE}-v{METHOD_VERSION}"
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +35,7 @@ def _get_face_app():
             name=MODEL,
             providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
         )
-        _face_app.prepare(ctx_id=0, det_size=(320, 320))
+        _face_app.prepare(ctx_id=0, det_size=(DET_SIZE, DET_SIZE))
     return _face_app
 
 
@@ -54,29 +60,46 @@ def cosine_distance(emb1: np.ndarray, emb2: np.ndarray) -> float:
     return float(1.0 - np.dot(emb1, emb2) / (np.linalg.norm(emb1) * np.linalg.norm(emb2)))
 
 
+def file_fingerprint(path) -> str:
+    """Short hash of an image's absolute path, size and modification time."""
+    st = os.stat(path)
+    key = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}"
+    return hashlib.sha1(key.encode()).hexdigest()[:16]
+
+
 class EmbeddingStore:
     """
-    Embeddings looked up in memory, then on disk (fixed images only), then computed.
+    Embeddings looked up in memory, then on disk, then computed.
 
-    Fixed images (morphs and originals) never change between runs, so they are cached
-    in `cache_dir`. Demorphed images are only kept in memory.
+    Disk files live in <cache_dir>/<namespace>/, so every method (model, detector,
+    preprocessing, version) has its own folder and never reads another method's files.
+    The file key includes the image path, size and modification time: an image that
+    changes is computed again. With `fixed_dirs`, only images inside those folders go
+    to disk (e.g. not the demorphed ones, which change between runs). With
+    `cache_dir=None` the store keeps embeddings in memory only.
     """
 
-    def __init__(self, cache_dir, fixed_dirs=(), compute=None):
-        self.cache_dir = Path(cache_dir)
+    def __init__(self, cache_dir, namespace=NAMESPACE, compute=None, fixed_dirs=None):
+        self.cache_dir = Path(cache_dir) / namespace if cache_dir is not None else None
         # Trailing separator: "/data/morphs_out" must not match "/data/morphs"
-        self.fixed_dirs = tuple(os.path.join(os.path.abspath(d), "") for d in fixed_dirs)
+        self.fixed_dirs = (
+            None
+            if fixed_dirs is None
+            else tuple(os.path.join(os.path.abspath(d), "") for d in fixed_dirs)
+        )
         self._compute = compute or (lambda path: compute_embeddings(path))
         self._memory: dict[str, np.ndarray] = {}
         self.hits = self.disk_hits = self.misses = 0
 
-    def is_fixed(self, path: str) -> bool:
-        return bool(self.fixed_dirs) and os.path.abspath(path).startswith(self.fixed_dirs)
+    def on_disk(self, path: str) -> bool:
+        if self.cache_dir is None:
+            return False
+        if self.fixed_dirs is None:
+            return True
+        return os.path.abspath(path).startswith(self.fixed_dirs)
 
     def cache_file(self, path: str) -> Path:
-        key = f"{os.path.abspath(path)}|{MODEL}|{DETECTOR}"
-        h = hashlib.sha1(key.encode()).hexdigest()[:12]
-        return self.cache_dir / f"{Path(path).stem}_{h}.npy"
+        return self.cache_dir / f"{Path(path).stem}_{file_fingerprint(path)}.npy"
 
     def get(self, path: str) -> np.ndarray:
         if path in self._memory:
@@ -84,24 +107,21 @@ class EmbeddingStore:
             return self._memory[path]
 
         emb = None
-        if self.is_fixed(path):
-            f = self.cache_file(path)
-            if f.is_file():
-                try:
-                    emb = np.load(f)
-                    self.disk_hits += 1
-                except Exception:  # corrupted file: recompute
-                    emb = None
-            if emb is None:
-                emb = self._compute(path)
-                self.misses += 1
+        f = self.cache_file(path) if self.on_disk(path) and os.path.exists(path) else None
+        if f is not None and f.is_file():
+            try:
+                emb = np.load(f)
+                self.disk_hits += 1
+            except Exception:  # corrupted file: recompute
+                emb = None
+        if emb is None:
+            emb = self._compute(path)
+            self.misses += 1
+            if f is not None:
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 tmp = f.with_name(f"{f.stem}.{os.getpid()}.tmp.npy")
                 np.save(tmp, emb)
                 os.replace(tmp, f)  # atomic write
-        else:
-            emb = self._compute(path)
-            self.misses += 1
 
         self._memory[path] = emb
         return emb
