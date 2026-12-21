@@ -914,7 +914,7 @@ def run_gate_check(
     return summary_dir
 
 
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Gate checker (morph & bonafide)")
     parser.add_argument(
         "--csv",
@@ -940,7 +940,7 @@ def main() -> None:
         default=THRESHOLD,
         help=f"Threshold drawn in the plots; use the one given to distance.py (default: {THRESHOLD})",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         run_gate_check(
             csv_path=args.csv, output=args.output, plot=args.plot, threshold=args.threshold

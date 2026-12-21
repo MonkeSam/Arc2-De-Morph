@@ -212,3 +212,11 @@ distance_stats/
 
 .zed
 *.zip
+src/outputs/
+viewer.html
+
+# Arc2Face setup and data kept in the repo root (see README)
+/arc2face
+/models
+/external
+/datasets

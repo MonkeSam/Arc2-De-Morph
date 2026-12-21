@@ -262,7 +262,7 @@ render();
 """
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Build viewer.html to compare comparison sheets of different runs, algorithms or interpolation modes (morph and bonafide)"
     )
@@ -280,7 +280,7 @@ def main():
         help="Pair sheets by criminal, accomplice and pose only",
     )
     ap.add_argument("--out", default="viewer.html", help="Output HTML file (default: viewer.html)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     gens = []
     for r in args.paths:
