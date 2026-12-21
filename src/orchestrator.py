@@ -8,7 +8,7 @@ from pathlib import Path
 
 from common._paths import resolve_output_dir
 from common.const import DEFAULT_OUTPUT_ROOT, DEMORPH_SUBDIR, STATS_SUBDIR
-from common.utlis import add_common_args, algorithm_code
+from common.utils import add_common_args, algorithm_code
 
 HERE = Path(__file__).resolve().parent
 CONDA = (

@@ -27,7 +27,7 @@ from common.const import (
     THRESHOLD,
     column,
 )
-from common.utlis import INV_SELF_PATTERN, original_name
+from common.utils import INV_SELF_PATTERN, original_name
 from distance.distance import DETECTOR, MODEL, _compute
 
 logger = logging.getLogger(__name__)

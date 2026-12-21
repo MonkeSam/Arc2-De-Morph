@@ -31,4 +31,3 @@ DEFAULT_DEMORPH_PATH = str(Path(__file__).resolve().parent.parent / "outputs" / 
 DEFAULT_OUTPUT_ROOT = "Arc2DeMorph"
 DEFAULT_BONAFIDE_ROOT = "sanity_check"
 DEMORPH_SUBDIR = "invslerp"
-GATE_LOG_NAME = "gate_results.log"

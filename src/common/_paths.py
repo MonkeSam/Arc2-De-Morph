@@ -1,3 +1,5 @@
+"""Project paths. Importing this module also makes `common`, `demorph`, `distance`
+and the Arc2Face package importable, whatever folder the scripts are launched from."""
 import os
 import sys
 from pathlib import Path
@@ -7,11 +9,13 @@ SRC_DIR = COMMON_DIR.parent
 ROOT = SRC_DIR.parent
 OUTPUTS_DIR = SRC_DIR / "outputs"
 
-for p in (str(ROOT), str(SRC_DIR), str(COMMON_DIR)):
+# Folder with the Arc2Face setup: arc2face/, models/ and external/emoca/.
+# Defaults to the repository root; set ARC2FACE_DIR to use an Arc2Face clone elsewhere.
+ARC2FACE_DIR = Path(os.environ.get("ARC2FACE_DIR", ROOT)).expanduser().resolve()
+
+for p in (str(ARC2FACE_DIR), str(ROOT), str(SRC_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
-
-os.chdir(ROOT)
 
 
 def resolve_output_dir(raw_path: str) -> str:

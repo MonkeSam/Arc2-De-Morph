@@ -5,11 +5,11 @@ SRC_DIR = Path(__file__).resolve().parents[1]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from common import _paths
+from common._paths import ARC2FACE_DIR
 import argparse
 import os
 import random
-import re
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -19,17 +19,16 @@ from diffusers import (
     DPMSolverMultistepScheduler,
     LCMScheduler,
     StableDiffusionControlNetPipeline,
-    StableDiffusionPipeline,
     UNet2DConditionModel,
 )
 from gdl.datasets.ImageTestDataset import preprocess_for_emoca
 from gdl.utils.FaceDetector import FAN
 from gdl_apps.EMOCA.utils.load import load_model
 from insightface.app import FaceAnalysis
-from PIL import Image
+from PIL import Image, ImageOps
 
 from common.const import DEFAULT_DEMORPH_PATH
-from common.utlis import (
+from common.utils import (
     add_common_args,
     algorithm_code,
     extracted_dir,
@@ -38,107 +37,92 @@ from common.utlis import (
     original_name,
 )
 
-# global variable
 MAX_SEED = np.iinfo(np.int32).max
 device = "cuda:0"
 dtype = torch.float16
 
-# Load face detection and recognition package
-app = FaceAnalysis(
-    name="antelopev2",
-    root="./",
-    providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
-)
-app.prepare(ctx_id=0, det_size=(640, 640))
+BASE_MODEL = "stable-diffusion-v1-5/stable-diffusion-v1-5"
+MODELS_DIR = ARC2FACE_DIR / "models"
+EMOCA_MODELS_DIR = ARC2FACE_DIR / "external" / "emoca" / "assets" / "EMOCA" / "models"
+EMOCA_MODEL_NAME = "EMOCA_v2_lr_mse_20"
 
-# Load pipeline
-base_model = "stable-diffusion-v1-5/stable-diffusion-v1-5"
-encoder = CLIPTextModelWrapper.from_pretrained(
-    "models", subfolder="encoder", torch_dtype=dtype
-)
-unet = UNet2DConditionModel.from_pretrained(
-    "models", subfolder="arc2face", torch_dtype=dtype
-)
-controlnet = ControlNetModel.from_pretrained(
-    "models", subfolder="controlnet", torch_dtype=dtype
-)
-pipeline = StableDiffusionControlNetPipeline.from_pretrained(
-    base_model,
-    text_encoder=encoder,
-    unet=unet,
-    controlnet=controlnet,
-    torch_dtype=dtype,
-    safety_checker=None,
-)
-pipeline.scheduler = DPMSolverMultistepScheduler.from_config(pipeline.scheduler.config)
-pipeline = pipeline.to(device)
-
-# load and disable LCM
-pipeline.load_lora_weights("latent-consistency/lcm-lora-sdv1-5")
-pipeline.disable_lora()
-
-# Load Emoca
-face_detector = FAN()
-path_to_models = "external/emoca/assets/EMOCA/models"
-model_name = "EMOCA_v2_lr_mse_20"
-mode = "detail"
-emoca_model, conf = load_model(path_to_models, model_name, mode)
-emoca_model.to(device)
-emoca_model.eval()
+_models = None
 
 
-def slerp(v0, v1, t, DOT_THRESHOLD=0.9995):
-    """
-    Spherical linear interpolation
-    Args:
-      v0: Morphed vector
-      v1: Input vector
-      t: Float value between 0.0 and 1.0
-      DOT_THRESHOLD: Threshold for considering the two vectors as
-                              colinear. Not recommended to alter this.
-    Returns:
-        Interpolation vector between v0 and v1
-    """
-    assert v0.shape == v1.shape, "shapes of v0 and v1 must match"
+def load_models() -> SimpleNamespace:
+    """Load InsightFace, the Arc2Face pipeline and EMOCA once, on first use."""
+    global _models
+    if _models is not None:
+        return _models
 
-    # Normalize the vectors to get the directions and angles
-    v0_norm = torch.norm(v0, dim=-1)
-    v1_norm = torch.norm(v1, dim=-1)
-
-    v0_normed = v0 / v0_norm.unsqueeze(-1)
-    v1_normed = v1 / v1_norm.unsqueeze(-1)
-
-    # Dot product with the normalized vectors
-    dot = (v0_normed * v1_normed).sum(-1)
-    dot_mag = dot.abs()
-
-    # if dp is NaN, it's because the v0 or v1 row was filled with 0s
-    # If absolute value of dot product is almost 1, vectors are ~colinear, so use lerp
-    gotta_lerp = dot_mag.isnan() | (dot_mag > DOT_THRESHOLD)
-    can_slerp = ~gotta_lerp
-
-    t_batch_dim_count = max(0, t.dim() - v0.dim()) if isinstance(t, torch.Tensor) else 0
-    t_batch_dims = (
-        t.shape[:t_batch_dim_count] if isinstance(t, torch.Tensor) else torch.Size([])
+    # Face detection and recognition (antelopev2 in <ARC2FACE_DIR>/models)
+    app = FaceAnalysis(
+        name="antelopev2",
+        root=str(ARC2FACE_DIR),
+        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
     )
-    out = torch.zeros_like(v0.expand(*t_batch_dims, *[-1] * v0.dim()))
+    app.prepare(ctx_id=0, det_size=(640, 640))
 
-    # if no elements are lerpable, our vectors become 0-dimensional, preventing broadcasting
-    if gotta_lerp.any():
-        print("COLLINEARE\t ")
-        # lerped = (v0_normed- t * v1_normed) / (1 - t) #inverse lerp, v0=morphed, v1=removed face
-        lerped = 2 * v0 - v1  # inverse lerp when t=0.5
-        out = lerped.where(gotta_lerp.unsqueeze(-1), out)
+    encoder = CLIPTextModelWrapper.from_pretrained(
+        str(MODELS_DIR), subfolder="encoder", torch_dtype=dtype
+    )
+    unet = UNet2DConditionModel.from_pretrained(
+        str(MODELS_DIR), subfolder="arc2face", torch_dtype=dtype
+    )
+    controlnet = ControlNetModel.from_pretrained(
+        str(MODELS_DIR), subfolder="controlnet", torch_dtype=dtype
+    )
+    pipeline = StableDiffusionControlNetPipeline.from_pretrained(
+        BASE_MODEL,
+        text_encoder=encoder,
+        unet=unet,
+        controlnet=controlnet,
+        torch_dtype=dtype,
+        safety_checker=None,
+    )
+    pipeline.scheduler = DPMSolverMultistepScheduler.from_config(pipeline.scheduler.config)
+    pipeline = pipeline.to(device)
 
-    # if no elements are slerpable, our vectors become 0-dimensional, preventing broadcasting
-    if can_slerp.any():
-        print(f"v0: {v0.size()}")
-        print(f"v1: {v1.size()}")
-        print(f"dot: {dot.size()}")
-        slerped = 2 * (dot.unsqueeze(-1) * v0) - v1  # reverse slerp function with t=0.5
-        out = slerped.where(can_slerp.unsqueeze(-1), out)
+    # LCM LoRA is loaded once and enabled only with --use_lcm
+    pipeline.load_lora_weights("latent-consistency/lcm-lora-sdv1-5")
+    pipeline.disable_lora()
 
-    return out
+    face_detector = FAN()
+    emoca_model, _ = load_model(str(EMOCA_MODELS_DIR), EMOCA_MODEL_NAME, "detail")
+    emoca_model.to(device)
+    emoca_model.eval()
+
+    _models = SimpleNamespace(
+        app=app, pipeline=pipeline, face_detector=face_detector, emoca=emoca_model
+    )
+    return _models
+
+
+def inverse_slerp(v_morph, v_removed, t=0.5, dot_threshold=0.9995):
+    """
+    Invert the Arc2Morph slerp: given the morph embedding and the removed subject's
+    embedding, return the embedding of the other subject.
+
+    For t = 0.5 the morph is the bisector of the two subjects, so the other subject is
+    the reflection of `v_removed` about `v_morph`: 2 * cos(morph, removed) * v_morph - v_removed.
+    This is exact for unit vectors (arcface-slerp); for CLIP-encoded tokens it assumes the
+    two subjects have the same norm. Nearly collinear vectors use the inverse lerp.
+
+    Only t = 0.5 is implemented for now.
+    """
+    if t != 0.5:
+        raise NotImplementedError("inverse_slerp currently supports only t = 0.5")
+    assert v_morph.shape == v_removed.shape, "shapes of v_morph and v_removed must match"
+
+    morph_dir = v_morph / torch.norm(v_morph, dim=-1, keepdim=True)
+    removed_dir = v_removed / torch.norm(v_removed, dim=-1, keepdim=True)
+    dot = (morph_dir * removed_dir).sum(-1, keepdim=True)
+
+    # NaN means a zero vector; |dot| ~ 1 means collinear vectors: use the inverse lerp
+    collinear = dot.isnan() | (dot.abs() > dot_threshold)
+    inv_lerp = 2 * v_morph - v_removed
+    inv_slerp = 2 * (dot * v_morph) - v_removed
+    return torch.where(collinear, inv_lerp, inv_slerp)
 
 
 def randomize_seed_fn(seed: int, randomize_seed: bool) -> int:
@@ -147,12 +131,23 @@ def randomize_seed_fn(seed: int, randomize_seed: bool) -> int:
     return seed
 
 
-def run_example(img_file, ref_img_file):
-    return generate_image(img_file, ref_img_file, 25, 3, 23, 2, False)
+def open_img(path):
+    return ImageOps.exif_transpose(Image.open(path))
+
+
+def _largest_face(faces):
+    return max(faces, key=lambda f: (f["bbox"][2] - f["bbox"][0]) * (f["bbox"][3] - f["bbox"][1]))
+
+
+def _normed_embedding(face):
+    emb = torch.tensor(face["embedding"], dtype=dtype)[None].to(device)
+    return emb / torch.norm(emb, dim=1, keepdim=True)
 
 
 def run_emoca(morphed_img):
-    bbox, bbox_type, landmarks = face_detector.run(
+    """Return the aligned morph and the EMOCA normal map used as ControlNet pose condition."""
+    m = load_models()
+    bbox, _, landmarks = m.face_detector.run(
         np.array(morphed_img.convert("RGB")), with_landmarks=True
     )
     if len(bbox) == 0:
@@ -164,14 +159,14 @@ def run_emoca(morphed_img):
         lmks = landmarks[0]
 
     ref_img_aligned = image_align(morphed_img.copy(), lmks, output_size=512)
-    ref_img_dict = preprocess_for_emoca(ref_img_aligned, face_detector)
+    ref_img_dict = preprocess_for_emoca(ref_img_aligned, m.face_detector)
     ref_img_dict["image"] = ref_img_dict["image"].unsqueeze(0).to(device)
 
     with torch.no_grad():
-        ref_codedict = emoca_model.encode(ref_img_dict, training=False)
+        ref_codedict = m.emoca.encode(ref_img_dict, training=False)
         tform = ref_img_dict["tform"].unsqueeze(0).to(device)
         tform = torch.inverse(tform).transpose(1, 2)
-        visdict = emoca_model.decode(
+        visdict = m.emoca.decode(
             ref_codedict,
             training=False,
             render_orig=True,
@@ -202,6 +197,9 @@ def generate_image(
     use_lcm,
     interp_mode,
 ):
+    """Generate the face left in `morphed_path` once the subject in `remove_path` is removed."""
+    m = load_models()
+    pipeline = m.pipeline
 
     if use_lcm:
         pipeline.scheduler = LCMScheduler.from_config(pipeline.scheduler.config)
@@ -212,13 +210,7 @@ def generate_image(
             pipeline.scheduler.config
         )
 
-    def open_img(f):
-        from PIL import Image, ImageOps
-
-        img = Image.open(f)
-        img = ImageOps.exif_transpose(img)
-        return img
-
+    # InsightFace expects BGR; the morph is padded to help detection near the borders
     remove_img = np.array(open_img(remove_path))[:, :, ::-1]
     morphed_img = np.array(open_img(morphed_path))[:, :, ::-1]
     pad = 128
@@ -229,64 +221,29 @@ def generate_image(
         constant_values=0,
     )
 
-    # Face detection and ID-embedding extraction
     print("Getting faces...")
-    remove_faces = app.get(remove_img)
-    morphed_faces = app.get(morphed_img)
-
+    remove_faces = m.app.get(remove_img)
+    morphed_faces = m.app.get(morphed_img)
     if len(remove_faces) == 0:
-        raise ValueError(
-            f"Face detection on criminal/accomplice failed! Please try with another input face image."
-        )
+        raise ValueError(f"Face detection failed on {remove_path}")
     if len(morphed_faces) == 0:
-        raise ValueError(
-            f"Face detection on morphed image failed! Please try with another input face image."
-        )
+        raise ValueError(f"Face detection failed on {morphed_path}")
 
-    remove_faces = sorted(
-        remove_faces,
-        key=lambda x: (x["bbox"][2] - x["bbox"][0]) * (x["bbox"][3] - x["bbox"][1]),
-    )[-1]  # select largest face (if more than one detected)
-    remove_id_emb = torch.tensor(remove_faces["embedding"], dtype=dtype)[None].to(
-        device
-    )
-    remove_id_emb = remove_id_emb / torch.norm(
-        remove_id_emb, dim=1, keepdim=True
-    )  # normalize embedding
-    morphed_faces = sorted(
-        morphed_faces,
-        key=lambda x: (x["bbox"][2] - x["bbox"][0]) * (x["bbox"][3] - x["bbox"][1]),
-    )[-1]  # select largest face (if more than one detected)
-    morphed_id_emb = torch.tensor(morphed_faces["embedding"], dtype=dtype)[None].to(
-        device
-    )
-    morphed_id_emb = morphed_id_emb / torch.norm(
-        morphed_id_emb, dim=1, keepdim=True
-    )  # normalize embedding
+    remove_id_emb = _normed_embedding(_largest_face(remove_faces))
+    morphed_id_emb = _normed_embedding(_largest_face(morphed_faces))
 
-    print("Projeting face embedding...")
+    print("Projecting face embedding...")
     if interp_mode == "arcface-slerp":
-        before_id_emb_interp = slerp(morphed_id_emb, remove_id_emb, 0.5)
-        before_id_emb_interp = before_id_emb_interp / torch.norm(
-            before_id_emb_interp, dim=1, keepdim=True
-        )  # normalize embedding
-        id_emb_interp = project_face_embs(
-            pipeline, before_id_emb_interp
-        )  # pass throught the encoder
-
-    else:  # encoded-slerp or encoded-lerp
-        remove_id_emb = project_face_embs(
-            pipeline, remove_id_emb
-        )  # pass throught the encoder
+        id_emb = inverse_slerp(morphed_id_emb, remove_id_emb, 0.5)
+        id_emb = id_emb / torch.norm(id_emb, dim=1, keepdim=True)
+        id_emb_interp = project_face_embs(pipeline, id_emb)
+    else:  # encoded-slerp
+        remove_id_emb = project_face_embs(pipeline, remove_id_emb)
         morphed_id_emb = project_face_embs(pipeline, morphed_id_emb)
+        id_emb_interp = inverse_slerp(morphed_id_emb, remove_id_emb, 0.5)
 
-        id_emb_interp = slerp(
-            morphed_id_emb, remove_id_emb, 0.5
-        )  # extracting   # interpolate between the two embeddings
-
-    # pose extraction with EMOCA
     print("Getting pose...")
-    ref_img_a, cond_img = run_emoca(open_img(morphed_path))
+    _, cond_img = run_emoca(open_img(morphed_path))
 
     generator = torch.Generator(device=device).manual_seed(seed)
 
@@ -303,10 +260,13 @@ def generate_image(
     return images[0]
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Morphing pipeline")
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Demorphing of Arc2Morph images")
     parser = add_common_args(
-        parser, DEFAULT_DEMORPH_PATH, "Output directory for the generated images"
+        parser,
+        DEFAULT_DEMORPH_PATH,
+        "Output directory for the generated images",
+        with_threshold=False,
     )
     parser.add_argument(
         "--num_steps", type=int, default=25, help="Number of diffusion steps"
@@ -332,85 +292,60 @@ if __name__ == "__main__":
         "--interp_mode",
         choices=["arcface-slerp", "encoded-slerp"],
         default="encoded-slerp",
-        help="Interpolation mode for the morphing",
+        help="Interpolation mode used by Arc2Morph",
     )
     parser.add_argument(
         "--pose",
         type=int,
         choices=[1, 2, 3],
         default=1,
-        help="Pose Id \n1 => -11\n2 =>-12\n3=>-13",
+        help="Pose of the removed reference image: 1 => -11, 2 => -12, 3 => -13",
     )
-    args = parser.parse_args()
-    ALGORITHM = algorithm_code(args.algorithm)
+    return parser.parse_args(argv)
 
-    pattern = re.compile(rf"^M_([^_]+)_([^_]+)_{ALGORITHM}_.+\.png$")
 
-    def extract_couples(morphed_path, morphed_stem, extract_face_path, removed_stem):
+def collect_jobs(morphs_dir, original_dir, algorithm, pose):
+    """(morph path, criminal path, accomplice path) for every morph whose originals exist."""
+    morph_re = morph_pattern(algorithm)
+    jobs = []
+    for name in sorted(os.listdir(morphs_dir)):
+        m = morph_re.match(name)
+        if not m:
+            continue
+        criminal = os.path.join(original_dir, original_name(m["criminal"], f"1{pose}"))
+        accomplice = os.path.join(original_dir, original_name(m["accomplice"], f"1{pose}"))
+        if os.path.exists(criminal) and os.path.exists(accomplice):
+            jobs.append((os.path.join(morphs_dir, name), criminal, accomplice))
+    return jobs
 
-        fname = inv_name(
-            morphed_stem, removed_stem
-        )  # inverse [INV] of morphed image extracting [EXTR] face
-        fpath = os.path.join(
-            extracted_dir(args.output, ALGORITHM, args.interp_mode), fname
-        )
-        if not os.path.exists(fpath):
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    algorithm = algorithm_code(args.algorithm)
+    out_dir = extracted_dir(args.output, algorithm, args.interp_mode)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    for morphed_path, criminal_path, accomplice_path in collect_jobs(
+        args.morphs, args.original, algorithm, args.pose
+    ):
+        morphed_stem = Path(morphed_path).stem
+        # Removing the criminal leaves the accomplice, and vice versa
+        for removed_path in (criminal_path, accomplice_path):
+            out_path = out_dir / inv_name(morphed_stem, Path(removed_path).stem)
+            if out_path.exists():
+                continue
             image = generate_image(
                 morphed_path,
-                extract_face_path,
-                num_steps,
-                guidance_scale,
-                seed,
+                removed_path,
+                args.num_steps,
+                args.guidance_scale,
+                randomize_seed_fn(args.seed, args.randomize_seed),
                 1,
-                use_lcm,
-                interp_mode,
+                args.use_lcm,
+                args.interp_mode,
             )
-            image.save(fpath)
+            image.save(out_path)
 
-    MORPH_RE = morph_pattern(ALGORITHM)
-    paths = []
-    pose = args.pose
-    for name in sorted(os.listdir(args.morphs)):
-        m = MORPH_RE.match(name)
-        if m:
-            criminal = original_name(m["criminal"], f"1{pose}")
-            accomplice = original_name(m["accomplice"], f"1{pose}")
-            if os.path.exists(
-                os.path.join(args.original, accomplice)
-            ) and os.path.exists(os.path.join(args.original, criminal)):
-                paths.append((name, criminal, accomplice))
 
-    paths = [
-        (
-            os.path.join(args.morphs, x[0]),
-            os.path.join(args.original, x[1]),
-            os.path.join(args.original, x[2]),
-        )
-        for x in paths
-    ]
-
-    num_steps = args.num_steps
-    guidance_scale = args.guidance_scale
-    seed = args.seed
-    use_lcm = args.use_lcm
-    randomize_seed = args.randomize_seed
-    interp_mode = args.interp_mode
-    seed = randomize_seed_fn(seed, randomize_seed)
-    out_path = os.path.join(args.output, f"{ALGORITHM}/{interp_mode}")
-    if not os.path.exists(out_path):
-        os.makedirs(out_path)
-
-    for morphed_path, criminal_path, accomplice_path in paths:
-        criminal_path = criminal_path.strip()
-        morphed_path = morphed_path.strip()
-        accomplice_path = accomplice_path.strip()
-        morphed_stem = morphed_path.split("/")[-1].split(".")[0]
-        criminal_stem = criminal_path.split("/")[-1].split(".")[0]
-        accomplice_stem = accomplice_path.split("/")[-1].split(".")[0]
-
-        extract_couples(
-            morphed_path, morphed_stem, criminal_path, criminal_stem
-        )  # extracting accomplice
-        extract_couples(
-            morphed_path, morphed_stem, accomplice_path, accomplice_stem
-        )  # extracting criminal
+if __name__ == "__main__":
+    main()

@@ -11,20 +11,27 @@ def add_common_args(
     output_dir: str = ".",
     output_help: str = "Output directory",
     output_required: bool = True,
+    with_threshold: bool = True,
 ):
-    """Common argument in demorph.py and distance.py."""
+    """Arguments shared by demorph.py, distance.py and orchestrator.py."""
 
     def two_digits(value: str) -> str:
         """Algorithm code format check."""
         if not re.fullmatch(r"\d{2}", value):
             raise argparse.ArgumentTypeError(
-                f"'{value}' invalid value: only 2 digits are needed"
+                f"'{value}' invalid value: pass the two digits only (e.g. 05 for C05)"
             )
         return value
 
     parser.add_argument("--morphs", type=str, required=True, help="Directory of the morphed images")
     parser.add_argument("--original", type=str, required=True, help="Directory of the original images")
-    parser.add_argument("--threshold", type=float, default=THRESHOLD, help="Similarity threshold")
+    if with_threshold:
+        parser.add_argument(
+            "--threshold",
+            type=float,
+            default=THRESHOLD,
+            help=f"Verification threshold on cosine distance (default: {THRESHOLD})",
+        )
     parser.add_argument(
         "--output",
         type=resolve_output_dir,
@@ -36,7 +43,7 @@ def add_common_args(
         "--algorithm",
         type=two_digits,
         required=True,
-        help="Select images generated with a specific algorithm, must be algorithm integer code for 'CXX'",
+        help="Arc2Morph algorithm code, two digits only: 05 for C05",
     )
     return parser
 
@@ -74,10 +81,6 @@ INV_PATTERN = re.compile(
 INV_SELF_PATTERN = re.compile(
     r"^INV_(?P<subj>[^_-]+)-(?P<t_pose>\d+)_REMOVED_(?P<r_subj>[^_-]+)-(?P<r_pose>\d+)\.png$"
 )
-
-
-def stem_of(path) -> str:
-    return Path(path).stem
 
 
 def extracted_dir(base, algorithm: str, interp_mode: str) -> Path:

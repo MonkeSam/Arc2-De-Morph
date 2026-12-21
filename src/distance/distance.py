@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import cv2
 from insightface.app import FaceAnalysis
-from common.utlis import *
+from common.utils import *
 from common.const import *
 from common.compare_view import export_sheets
 
